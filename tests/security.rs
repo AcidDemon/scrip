@@ -120,6 +120,28 @@ async fn banned_client_cannot_bypass_via_extra_leading_xff_line() {
     assert_eq!(st, 403, "last XFF line (the banned IP) must win");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn banned_client_cannot_bypass_via_non_ascii_entry_in_a_merged_line() {
+    // nginx ($proxy_add_x_forwarded_for) and Go's ReverseProxy append the
+    // client's address to the client's own header line. A byte outside
+    // visible ASCII to its left must not send the answer to the peer.
+    for list in [None, Some(vec!["127.0.0.1/32".to_string()])] {
+        let sv = serve(|c| {
+            if let Some(l) = &list {
+                c.trusted_proxies = l.clone();
+            }
+        })
+        .await;
+        sv.ctx
+            .bans
+            .replace(vec![("203.0.113.5/32".parse().unwrap(), None)]);
+        let (st, _, _) = post(sv.port, b"x", "X-Forwarded-For: \u{e9}, 203.0.113.5\r\n");
+        assert_eq!(st, 403, "{list:?}");
+        let (st, _, _) = post(sv.port, b"x", "X-Forwarded-For: \u{e9}, 203.0.113.6\r\n");
+        assert_eq!(st, 200, "{list:?}");
+    }
+}
+
 // The test peer is always 127.0.0.1. These set trusted_proxies so that it is
 // either a named proxy of ours or a peer we do not trust; a peer off loopback
 // cannot be had without listening outside 127.0.0.1.
