@@ -1424,3 +1424,76 @@ async fn banned_and_rate_limited_form_uploads_beat_parse_and_size() {
     let (st, _, _) = post(limited.port, b"junk", XYZ);
     assert_eq!(st, 429, "rate limited + broken form must be 429, not 400");
 }
+
+fn expires_at(sv: &support::TestServer, slug: &str) -> i64 {
+    let conn = rusqlite::Connection::open(&sv.ctx.config.db_path).unwrap();
+    conn.query_row(
+        "SELECT expires_at FROM paste WHERE slug = ?1",
+        [slug],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// GET and POST of /raw send the row's expiry, with the default retention
+/// and with a ttl, next to the Date header the viewer counts from. HEAD
+/// and a 404 send no expiry, and a normal paste never says it burned.
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_sends_the_row_expiry() {
+    let sv = serve(|_| {}).await;
+    let retention = sv.ctx.config.retention_days as i64 * 86_400;
+    for (path, span) in [("/", retention), ("/?ttl=10m", 600)] {
+        let before = scrip::intake::now_epoch();
+        let (st, _, body) = post_path(sv.port, path, b"x");
+        let after = scrip::intake::now_epoch();
+        assert_eq!(st, 200);
+        let slug = slug_of(&body);
+        let want = expires_at(&sv, &slug);
+        assert!(
+            (before + span..=after + span).contains(&want),
+            "{path}: {want} not within {before}..={after} plus {span}"
+        );
+        for method in ["GET", "POST"] {
+            let (st, h, _) = raw_req(sv.port, method, &slug);
+            assert_eq!(st, 200, "{method} {path}");
+            assert_eq!(h["x-scrip-expires"], want.to_string(), "{method} {path}");
+            assert!(!h.contains_key("x-scrip-burn"), "{method} {path}: {h:?}");
+            assert!(h.contains_key("date"), "{method} {path}: {h:?}");
+        }
+        let (st, h, _) = head(sv.port, &format!("/raw/{slug}"));
+        assert_eq!(st, 200);
+        assert!(!h.contains_key("x-scrip-expires"), "HEAD {path}: {h:?}");
+        assert!(!h.contains_key("x-scrip-burn"), "HEAD {path}: {h:?}");
+    }
+    let (st, h, _) = get(sv.port, "/raw/nosuch00");
+    assert_eq!(st, 404);
+    assert!(!h.contains_key("x-scrip-expires"), "{h:?}");
+    assert!(!h.contains_key("x-scrip-burn"), "{h:?}");
+}
+
+/// The read that consumes a burn paste says so and sends the expiry; the
+/// read after it is a 404 with neither header. A HEAD before it consumes
+/// nothing and sends neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn burn_read_says_so_and_sends_the_expiry() {
+    let sv = serve(|_| {}).await;
+    for method in ["GET", "POST"] {
+        let (st, _, body) = post_path(sv.port, "/?burn=1&ttl=10m", b"once");
+        assert_eq!(st, 200);
+        let slug = slug_of(&body);
+        let want = expires_at(&sv, &slug);
+        let (st, h, _) = head(sv.port, &format!("/raw/{slug}"));
+        assert_eq!(st, 200);
+        assert!(!h.contains_key("x-scrip-expires"), "HEAD: {h:?}");
+        assert!(!h.contains_key("x-scrip-burn"), "HEAD: {h:?}");
+        let (st, h, raw) = raw_req(sv.port, method, &slug);
+        assert_eq!(st, 200, "{method}");
+        assert_eq!(raw, b"once", "{method}");
+        assert_eq!(h["x-scrip-burn"], "1", "{method}");
+        assert_eq!(h["x-scrip-expires"], want.to_string(), "{method}");
+        let (st, h, _) = raw_req(sv.port, method, &slug);
+        assert_eq!(st, 404, "{method}");
+        assert!(!h.contains_key("x-scrip-expires"), "{method}: {h:?}");
+        assert!(!h.contains_key("x-scrip-burn"), "{method}: {h:?}");
+    }
+}

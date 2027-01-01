@@ -30,12 +30,15 @@ pub struct NewPaste<'a> {
 pub struct StoredPaste {
     pub body: Vec<u8>,
     pub ended: EndReason,
+    /// The row's expiry, in Unix seconds.
+    pub expires_at: i64,
 }
 
 fn stored_paste(r: &rusqlite::Row) -> rusqlite::Result<StoredPaste> {
     Ok(StoredPaste {
         body: r.get(0)?,
         ended: EndReason::from_db(r.get(1)?),
+        expires_at: r.get(2)?,
     })
 }
 
@@ -359,7 +362,7 @@ impl Store {
     pub fn get_stored(&self, slug: &str) -> rusqlite::Result<Option<StoredPaste>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
-            "SELECT body, ended FROM paste
+            "SELECT body, ended, expires_at FROM paste
              WHERE slug = ?1 AND burn = 0 AND expires_at > unixepoch()",
             params![slug],
             stored_paste,
@@ -385,9 +388,9 @@ impl Store {
         let row: Option<(StoredPaste, i64)> = conn
             .query_row(
                 "DELETE FROM paste WHERE slug = ?1 AND burn = 1 AND expires_at > unixepoch()
-                 RETURNING body, ended, size",
+                 RETURNING body, ended, expires_at, size",
                 params![slug],
-                |r| Ok((stored_paste(r)?, r.get(2)?)),
+                |r| Ok((stored_paste(r)?, r.get(3)?)),
             )
             .map(Some)
             .or_else(|e| match e {

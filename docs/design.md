@@ -244,8 +244,11 @@ public interface.
 ```
 GET  /              landing page
 GET  /<slug>        viewer shell, text/html
-GET  /raw/<slug>    text/plain; charset=utf-8, plus X-Scrip-Incomplete: idle
-                    or deadline when a timeout ended the TCP upload
+GET  /raw/<slug>    text/plain; charset=utf-8, plus X-Scrip-Expires with the
+                    expiry in Unix seconds, X-Scrip-Burn: 1 on the read that
+                    deletes a burn paste, and X-Scrip-Incomplete: idle or
+                    deadline when a timeout ended the TCP upload; HEAD sends
+                    none of them
 POST /              body is the paste, or the file of a multipart/form-data
                     upload; returns the URL and X-Delete-Token
 DELETE /<slug>      X-Delete-Token authorizes; a wrong token is a 404

@@ -206,6 +206,8 @@ pub enum StoreOutcome {
         /// HTTP DELETE. The TCP door has no reply channel for it and drops
         /// it, so the one-line `nc` reply contract stays intact.
         delete_token: String,
+        /// The row's expiry, in Unix seconds.
+        expires_at: i64,
     },
     QuotaFull,
     SourceCapped,
@@ -605,6 +607,7 @@ pub async fn store_paste(
                 return StoreOutcome::Stored {
                     slug: url_slug,
                     delete_token: token,
+                    expires_at: expires,
                 };
             }
             Ok(Ok(false)) if attempt == 0 => {}
