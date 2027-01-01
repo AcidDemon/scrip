@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use ipnet::IpNet;
 use serde::Deserialize;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/scrip/scrip.toml";
@@ -26,6 +27,9 @@ pub struct Config {
     pub public_tcp_port: Option<u16>,
     pub base_url: String,
     pub db_path: PathBuf,
+    /// Networks, in CIDR form, whose X-Forwarded-For is believed. See
+    /// `trusted_nets`.
+    pub trusted_proxies: Vec<String>,
     pub max_paste_bytes: u64,
     pub idle_timeout_secs: u64,
     pub total_deadline_secs: u64,
@@ -65,6 +69,7 @@ impl Default for Config {
             public_tcp_port: None,
             base_url: "http://localhost:8080".into(),
             db_path: "scrip.db".into(),
+            trusted_proxies: vec!["127.0.0.0/8".into(), "::1/128".into()],
             max_paste_bytes: 512 * 1024,
             idle_timeout_secs: 5,
             total_deadline_secs: 30,
@@ -104,6 +109,43 @@ impl Config {
         } else {
             LogPastes::Url
         })
+    }
+
+    /// `trusted_proxies` as networks. An IPv4-mapped entry comes back in its
+    /// IPv4 form, because `client_ip` compares canonical addresses. A /0 is
+    /// refused, in either form: with it, every client could name its own
+    /// address.
+    pub fn trusted_nets(&self) -> Result<Vec<IpNet>, String> {
+        self.trusted_proxies
+            .iter()
+            .map(|s| {
+                let net = s.trim().parse::<IpNet>().map_err(|_| {
+                    format!(
+                        "trusted_proxies: {s:?} is not a network in CIDR form \
+                         (for one address, write 192.0.2.7/32 or 2001:db8::7/128)"
+                    )
+                })?;
+                let net = crate::policy::unmapped(net);
+                if net.prefix_len() == 0 {
+                    return Err(format!(
+                        "trusted_proxies: {s:?} covers every address, so any client \
+                         could name its own; list only the proxies you run"
+                    ));
+                }
+                Ok(net)
+            })
+            .collect()
+    }
+
+    /// Trusted networks wider than /8 for IPv4 or /32 for IPv6, for the
+    /// startup warning. Empty when the list does not parse.
+    pub fn wide_trusted_proxies(&self) -> Vec<IpNet> {
+        let mut nets = self.trusted_nets().unwrap_or_default();
+        nets.retain(|n| match n {
+            IpNet::V4(n) => n.prefix_len() < 8,
+            IpNet::V6(n) => n.prefix_len() < 32,
+        });
+        nets
     }
 
     /// Explicit path must exist. With no explicit path, the system config is
@@ -153,6 +195,7 @@ impl Config {
             }
             Some(_) => {}
         }
+        self.trusted_nets()?;
         if self.max_paste_bytes == 0 {
             return Err("max_paste_bytes must be at least 1".into());
         }
@@ -408,5 +451,96 @@ mod tests {
             c.validate().is_err(),
             "autoban_max_minutes below autoban_minutes must be rejected when autoban is enabled"
         );
+    }
+
+    fn nets(v: &[&str]) -> Vec<IpNet> {
+        v.iter().map(|s| s.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn trusted_proxies_default_is_loopback() {
+        let c = Config::default();
+        assert_eq!(c.trusted_proxies, ["127.0.0.0/8", "::1/128"]);
+        assert_eq!(c.trusted_nets().unwrap(), nets(&["127.0.0.0/8", "::1/128"]));
+        // a file that does not name the key keeps the default
+        let c: Config = toml::from_str("db_path = \"x.db\"\n").unwrap();
+        assert_eq!(c.trusted_proxies, ["127.0.0.0/8", "::1/128"]);
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn trusted_proxies_takes_v4_and_v6_networks() {
+        let c: Config = toml::from_str(
+            "trusted_proxies = [\"10.88.0.0/16\", \"2001:db8::/48\", \"192.0.2.7/32\", \
+             \"::ffff:198.51.100.0/120\"]\n",
+        )
+        .unwrap();
+        assert!(c.validate().is_ok());
+        // the mapped entry comes back as the v4 net it stands for
+        assert_eq!(
+            c.trusted_nets().unwrap(),
+            nets(&[
+                "10.88.0.0/16",
+                "2001:db8::/48",
+                "192.0.2.7/32",
+                "198.51.100.0/24"
+            ])
+        );
+    }
+
+    #[test]
+    fn trusted_proxies_refuses_what_does_not_parse() {
+        for bad in ["10.0.0.1", "10.0.0.0/33", "proxy.local/32", "", "::1/129"] {
+            let c = Config {
+                trusted_proxies: vec!["127.0.0.0/8".into(), bad.into()],
+                ..Config::default()
+            };
+            let err = c.validate().unwrap_err();
+            assert!(
+                err.contains("trusted_proxies") && err.contains("CIDR"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_refuses_every_slash_zero() {
+        for all in ["0.0.0.0/0", "::/0", "10.0.0.0/0", "::ffff:0.0.0.0/96"] {
+            let c = Config {
+                trusted_proxies: vec![all.into()],
+                ..Config::default()
+            };
+            let err = c.validate().unwrap_err();
+            assert!(err.contains("covers every address"), "{all}: {err}");
+        }
+        // also when it comes from a file, as at startup
+        let c: Config = toml::from_str("trusted_proxies = [\"::/0\"]\n").unwrap();
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn wide_trusted_proxies_are_picked_out_for_the_warning() {
+        assert!(Config::default().wide_trusted_proxies().is_empty());
+        let c = Config {
+            trusted_proxies: vec![
+                "10.0.0.0/8".into(),
+                "10.0.0.0/7".into(),
+                "2001:db8::/32".into(),
+                "2001:db8::/31".into(),
+                "::ffff:10.0.0.0/103".into(),
+            ],
+            ..Config::default()
+        };
+        assert_eq!(
+            c.wide_trusted_proxies(),
+            nets(&["10.0.0.0/7", "2001:db8::/31", "10.0.0.0/7"])
+        );
+    }
+
+    #[test]
+    fn trusted_proxies_may_be_empty() {
+        let c: Config = toml::from_str("trusted_proxies = []\n").unwrap();
+        assert!(c.validate().is_ok());
+        assert!(c.trusted_nets().unwrap().is_empty());
     }
 }

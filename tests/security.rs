@@ -121,6 +121,134 @@ async fn banned_client_cannot_bypass_via_extra_leading_xff_line() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn banned_client_cannot_bypass_via_non_ascii_entry_in_a_merged_line() {
+    // nginx ($proxy_add_x_forwarded_for) and Go's ReverseProxy append the
+    // client's address to the client's own header line. A byte outside
+    // visible ASCII to its left must not send the answer to the peer.
+    for list in [None, Some(vec!["127.0.0.1/32".to_string()])] {
+        let sv = serve(|c| {
+            if let Some(l) = &list {
+                c.trusted_proxies = l.clone();
+            }
+        })
+        .await;
+        sv.ctx
+            .bans
+            .replace(vec![("203.0.113.5/32".parse().unwrap(), None)]);
+        let (st, _, _) = post(sv.port, b"x", "X-Forwarded-For: \u{e9}, 203.0.113.5\r\n");
+        assert_eq!(st, 403, "{list:?}");
+        let (st, _, _) = post(sv.port, b"x", "X-Forwarded-For: \u{e9}, 203.0.113.6\r\n");
+        assert_eq!(st, 200, "{list:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loopback_entry_is_not_walked_past_with_the_default_list() {
+    // A relay on the host (sslh, stunnel, an onion service) reaches the proxy
+    // from 127.0.0.1 and writes no entry, so the proxy appends 127.0.0.1
+    // after whatever the client sent. The client's own entry must buy
+    // neither a bucket, nor a way round a ban, nor a ban on someone else.
+    let a = "X-Forwarded-For: 203.0.113.5, 127.0.0.1\r\n";
+    let b = "X-Forwarded-For: 203.0.113.6, 127.0.0.1\r\n";
+    let sv = serve(|c| {
+        c.rate_burst = 1.0;
+        c.rate_per_minute = 0.6;
+        c.autoban_threshold = 1;
+    })
+    .await;
+    assert_eq!(post(sv.port, b"a", a).0, 200);
+    assert_eq!(post(sv.port, b"b", b).0, 429, "one loopback bucket");
+    assert_eq!(post(sv.port, b"a", a).0, 429);
+    assert!(
+        sv.ctx.store.ban_rows().unwrap().is_empty(),
+        "a client's own entry got banned: {:?}",
+        sv.ctx.store.ban_rows().unwrap()
+    );
+    let strikes = sv.ctx.store.offense_strikes().unwrap();
+    assert!(
+        strikes.keys().all(|k| k == "127.0.0.1/32"),
+        "strikes went to a client's own entry: {strikes:?}"
+    );
+
+    let sv = serve(|_| {}).await;
+    sv.ctx
+        .bans
+        .replace(vec![("203.0.113.5/32".parse().unwrap(), None)]);
+    assert_eq!(
+        post(sv.port, b"a", a).0,
+        200,
+        "a named ban is not the source"
+    );
+}
+
+// The test peer is always 127.0.0.1. These set trusted_proxies so that it is
+// either a named proxy of ours or a peer we do not trust; a peer off loopback
+// cannot be had without listening outside 127.0.0.1.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trusted_proxy_chain_keeps_forwarded_clients_apart() {
+    // 127.0.0.1 stands for the proxy's bridge address, 10.88.0.0/16 for a
+    // second proxy of ours in front of it.
+    let trust = |c: &mut Config| {
+        c.trusted_proxies = vec!["127.0.0.1/32".into(), "10.88.0.0/16".into()];
+        c.rate_burst = 1.0;
+        c.rate_per_minute = 0.6;
+    };
+    let sv = serve(trust).await;
+    let a = "X-Forwarded-For: 203.0.113.5, 10.88.0.2\r\n";
+    let b = "X-Forwarded-For: 203.0.113.6, 10.88.0.2\r\n";
+    assert_eq!(post(sv.port, b"a", a).0, 200);
+    assert_eq!(post(sv.port, b"a", a).0, 429, "same client, same bucket");
+    assert_eq!(post(sv.port, b"b", b).0, 200, "other client, own bucket");
+    // a client-supplied entry left of the real one does not buy a new bucket
+    let forged = "X-Forwarded-For: 198.51.100.1, 203.0.113.5, 10.88.0.2\r\n";
+    assert_eq!(post(sv.port, b"a", forged).0, 429);
+
+    let sv = serve(trust).await;
+    sv.ctx
+        .bans
+        .replace(vec![("203.0.113.5/32".parse().unwrap(), None)]);
+    assert_eq!(post(sv.port, b"a", a).0, 403, "banned client");
+    assert_eq!(
+        post(sv.port, b"b", b).0,
+        200,
+        "the ban does not hit the other"
+    );
+    assert_eq!(get(sv.port, "/healthz").0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwarded_for_from_an_untrusted_peer_changes_nothing() {
+    for list in [vec!["10.88.0.0/16".to_string()], vec![]] {
+        let limited = |c: &mut Config| {
+            c.trusted_proxies = list.clone();
+            c.rate_burst = 1.0;
+            c.rate_per_minute = 0.6;
+        };
+        let sv = serve(limited).await;
+        let (st, _, _) = post(sv.port, b"a", "X-Forwarded-For: 203.0.113.5\r\n");
+        assert_eq!(st, 200, "{list:?}");
+        // a different name in the header is still the same peer
+        let (st, _, _) = post(sv.port, b"b", "X-Forwarded-For: 203.0.113.6\r\n");
+        assert_eq!(st, 429, "{list:?}");
+
+        let sv = serve(|c| c.trusted_proxies = list.clone()).await;
+        sv.ctx
+            .bans
+            .replace(vec![("203.0.113.0/24".parse().unwrap(), None)]);
+        // naming a banned address does not get the peer banned ...
+        let (st, _, _) = post(sv.port, b"x", "X-Forwarded-For: 203.0.113.9\r\n");
+        assert_eq!(st, 200, "{list:?}");
+        // ... and naming another does not lift a ban on the peer
+        sv.ctx
+            .bans
+            .replace(vec![("127.0.0.1/32".parse().unwrap(), None)]);
+        let (st, _, _) = post(sv.port, b"x", "X-Forwarded-For: 198.51.100.9\r\n");
+        assert_eq!(st, 403, "{list:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn view_page_of_missing_paste_carries_no_reflection() {
     let sv = serve(|_| {}).await;
     // slug is valid-shaped but absent; 404 page must be the static page,
@@ -417,6 +545,146 @@ async fn only_rate_limit_refusals_feed_the_autoban_tracker() {
     assert_eq!(rows.len(), 1, "one real rate-limit refusal must ban");
     assert_eq!(rows[0].0, "203.0.113.9/32");
     assert!(rows[0].1.as_deref().unwrap_or("").contains("auto"));
+}
+
+/// A Ctx whose first rate refusal crosses the auto-ban threshold, with
+/// `trusted` as its list of proxies. No listener: note_rate_refusal is the
+/// whole path under test.
+fn autoban_ctx(trusted: &[&str]) -> (tempfile::TempDir, Arc<Ctx>) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        db_path: dir.path().join("t.db"),
+        base_url: "https://t.local".into(),
+        trusted_proxies: trusted.iter().map(|s| s.to_string()).collect(),
+        autoban_threshold: 1,
+        autoban_window_secs: 60,
+        autoban_minutes: 30,
+        ..Default::default()
+    };
+    let store = Store::open(&config.db_path).unwrap();
+    (dir, Arc::new(Ctx::new(config, store)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trusted_proxy_off_loopback_is_never_auto_banned() {
+    // Every fallback of client_ip charges the clients behind a proxy to the
+    // proxy. A ban on it, exported into nftables, drops the whole site.
+    let (_dir, ctx) = autoban_ctx(&["127.0.0.0/8", "::1/128", "10.89.0.2/32"]);
+    note_rate_refusal(&ctx, "10.89.0.2".parse().unwrap(), Admit::RefusedSource).await;
+    assert!(
+        ctx.store.ban_rows().unwrap().is_empty(),
+        "the trusted proxy got banned: {:?}",
+        ctx.store.ban_rows().unwrap()
+    );
+    assert_eq!(
+        ctx.store.offense_strikes().unwrap().get("10.89.0.2/32"),
+        Some(&1),
+        "the strike is still recorded"
+    );
+
+    note_rate_refusal(&ctx, "203.0.113.9".parse().unwrap(), Admit::RefusedSource).await;
+    let rows = ctx.store.ban_rows().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "203.0.113.9/32");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_auto_ban_falls_inside_a_listed_network_wider_than_the_ban() {
+    // Podman's default network listed whole: a /32 ban on one of its
+    // addresses lies inside it and may be the proxy.
+    let (_dir, ctx) = autoban_ctx(&["127.0.0.0/8", "::1/128", "10.88.0.0/16"]);
+    note_rate_refusal(&ctx, "10.88.0.5".parse().unwrap(), Admit::RefusedSource).await;
+    assert!(
+        ctx.store.ban_rows().unwrap().is_empty(),
+        "an address inside the listed network got banned: {:?}",
+        ctx.store.ban_rows().unwrap()
+    );
+    assert_eq!(
+        ctx.store.offense_strikes().unwrap().get("10.88.0.5/32"),
+        Some(&1),
+        "the strike is still recorded"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_v6_auto_ban_covers_a_trusted_proxy() {
+    // An IPv6 ban is a /64 or a /48, so a neighbour of the proxy would take
+    // the proxy down with it.
+    let (_dir, ctx) = autoban_ctx(&["2001:db8:1::2/128"]);
+    note_rate_refusal(
+        &ctx,
+        "2001:db8:1::99".parse().unwrap(),
+        Admit::RefusedSource,
+    )
+    .await;
+    assert!(
+        ctx.store.ban_rows().unwrap().is_empty(),
+        "the /64 of the trusted proxy got banned: {:?}",
+        ctx.store.ban_rows().unwrap()
+    );
+    assert_eq!(
+        ctx.store.offense_strikes().unwrap().get("2001:db8:1::/64"),
+        Some(&1)
+    );
+
+    // the aggregate tier names the /48 that holds the proxy
+    for i in 1..=scrip::policy::AGGREGATE_FACTOR {
+        let ip = format!("2001:db8:1:{i:x}::9").parse().unwrap();
+        note_rate_refusal(&ctx, ip, Admit::RefusedAggregate).await;
+    }
+    assert!(
+        ctx.store.ban_rows().unwrap().is_empty(),
+        "the /48 of the trusted proxy got banned: {:?}",
+        ctx.store.ban_rows().unwrap()
+    );
+    assert_eq!(
+        ctx.store.offense_strikes().unwrap().get("2001:db8:1::/48"),
+        Some(&1)
+    );
+
+    // a /64 outside it is banned as before
+    note_rate_refusal(
+        &ctx,
+        "2001:db8:2::99".parse().unwrap(),
+        Admit::RefusedSource,
+    )
+    .await;
+    let rows = ctx.store.ban_rows().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "2001:db8:2::/64");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fifth_sibling_stays_a_64_when_the_48_holds_a_trusted_proxy() {
+    let (_dir, ctx) = autoban_ctx(&["2001:db8:1:ff::2/128"]);
+    let until = now_epoch() + 3600;
+    for i in 1..=4 {
+        ctx.store
+            .extend_ban(
+                &format!("2001:db8:1:{i}::/64"),
+                Some("auto: rate abuse"),
+                Some(until),
+            )
+            .unwrap();
+    }
+    note_rate_refusal(
+        &ctx,
+        "2001:db8:1:5::9".parse().unwrap(),
+        Admit::RefusedSource,
+    )
+    .await;
+    let rows = ctx.store.ban_rows().unwrap();
+    assert!(
+        !rows.iter().any(|(cidr, _, _)| cidr == "2001:db8:1::/48"),
+        "the /48 of the trusted proxy got banned: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|(cidr, _, _)| cidr == "2001:db8:1:5::/64"),
+        "the fifth /64 must still be banned: {rows:?}"
+    );
+    assert!(!ctx
+        .bans
+        .is_banned("2001:db8:1:ff::2".parse().unwrap(), now_epoch()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

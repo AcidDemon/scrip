@@ -194,13 +194,32 @@ is ineffective. IPv6 sources also share a budget per /48 at
 count, and auto-ban threshold. A routed /48 contains 65,536 /64s, which would
 each receive a separate allowance without the aggregate limit.
 
-For HTTP, the source is `client_ip`, which trusts `X-Forwarded-For` only
-from loopback. A source that still resolves to loopback is the proxy itself (or
+For HTTP, the source is `client_ip`. It reads `X-Forwarded-For` only when the
+peer lies in a network listed in `trusted_proxies` (by default `127.0.0.0/8`
+and `::1/128`), and then walks the entries from the right: the last header line
+first, and the last entry of a line first. Every entry inside a trusted network
+that is not loopback is a proxy hop and is passed over; the first entry that
+is loopback or outside them is the client, and nothing to its left is read. A
+loopback entry ends the walk whatever the list says: it only shows that
+something on the host reached the proxy, and a relay such as sslh or stunnel
+writes no entry of its own, so walking past it would believe its client. Such
+clients share one loopback source, as they did before the list existed. An
+entry that does not parse, a walk past 32 entries, a header of nothing but
+trusted hops that are not loopback, or no header gives the peer. Peer,
+entries and networks are compared in canonical form, so an IPv4-mapped address
+matches IPv4 networks. The config refuses a /0 in either family, since it
+would let every client name its own address.
+
+A source that still resolves to loopback is the proxy itself (or
 a local client) and is exempt from the connection cap, and is never a ban
 target: a missing forwarded header would otherwise cap the whole site at one
 source's budget, or ban the proxy on its own behalf. Its strikes are still
 recorded, so a misconfigured proxy is visible in the journal and in the
-`offense` table.
+`offense` table. No automatic ban covers a trusted proxy on any other address
+either: no ban row is written for a network, /32, /64 or /48, that shares an
+address with `trusted_proxies`, and a /64 is not promoted to a /48 that holds
+one. The strike is still recorded. The connection cap still applies to such a
+proxy: if it sends no forwarded header, its own address is the source.
 
 ## Banlist
 

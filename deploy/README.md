@@ -141,11 +141,15 @@ before copying the whole volume; do not copy a live database file alone.
 Host networking preserves the existing loopback proxy setup but removes
 network isolation. A proxy in the same network namespace, such as a Podman
 pod, can also connect over loopback. A separate proxy on a bridge network
-is not trusted: scrip ignores its `X-Forwarded-For`, so readers share the
-proxy's limits and bans. Plain port publishing also requires
-`listen_http = ["0.0.0.0:8080"]`; verify that the chosen TCP forwarding mode
-preserves client source IPs. Do not expose a bridged proxy deployment without
-addressing this trust boundary.
+connects from its bridge address, which is not trusted by default: scrip
+ignores its `X-Forwarded-For`, so readers share the proxy's limits and bans.
+Give the proxy a fixed address on that network and add it to the default list,
+for example `trusted_proxies = ["127.0.0.0/8", "::1/128", "10.89.0.2/32"]`.
+List that one address rather than the whole bridge subnet, because any
+container in a listed network can name its own client address. Plain port
+publishing also requires `listen_http = ["0.0.0.0:8080"]`; verify that the
+chosen TCP forwarding mode preserves client source IPs. Do not expose a
+bridged proxy deployment until the proxy's address is in `trusted_proxies`.
 
 TLS and nftables stay outside the application container. Application bans
 and rate limits still work without nftables; no `NET_ADMIN` capability is
@@ -208,6 +212,37 @@ too few sources for your site, lower
 
 Run scrip on loopback behind a reverse proxy (nginx, Caddy, etc.) that handles TLS.
 Append `X-Forwarded-For` to requests so scrip sees client IPs for rate limiting.
+scrip believes that header only from the networks in `trusted_proxies`, by
+default `["127.0.0.0/8", "::1/128"]`. With more than one proxy of yours in a
+row, list the address of each: scrip walks the header from the right, passes
+over every listed hop that is not loopback, and takes the first address that
+is loopback or that it does not trust as the client. List only proxies you
+run. Anyone inside a listed network can put any client address they like in
+the header.
+
+Every proxy you list, but for the one exception at the end of this section,
+must write the address its own connection came from, either by appending it to
+`X-Forwarded-For` (nginx `$proxy_add_x_forwarded_for`) or by replacing the
+header with it. A proxy that passes a client's header on unchanged lets that
+client choose its address.
+scrip never bans a listed proxy automatically, so a proxy that sends no usable
+header does not take the site down, but it is still capped like a single
+source.
+
+A loopback entry means that something on the host reached the proxy, and
+scrip cannot tell a second proxy from a relay that writes no header. So a
+loopback entry always ends the walk. Clients that come in through sslh,
+stunnel, a Tor onion service or an SSH tunnel all count as one loopback
+source, as they did before `trusted_proxies` existed. To tell them apart, the
+relay has to keep the source address, with sslh `--transparent` or the PROXY
+protocol towards the proxy. If you run two proxies of your own on one host,
+let the inner one pass the header on without adding an entry, or let the two
+talk over an address that is not loopback and list that address. The inner
+proxy of the first way is the one listed proxy that writes no entry: it is
+listed through loopback and passes on what the outer proxy wrote. In both
+cases, nothing but the outer proxy may reach the inner one, and nothing else
+may connect from the listed address. A relay that does would let its clients
+choose their address again.
 
 ## Logging
 

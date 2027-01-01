@@ -28,12 +28,18 @@ pub struct Ctx {
     pub conn_sem: Arc<Semaphore>,
     pub per_source: Mutex<HashMap<IpAddr, usize>>,
     pub violations: ViolationTracker,
+    /// `config.trusted_proxies`, parsed once for `http::client_ip` and the
+    /// auto-ban exemption in `note_rate_refusal`.
+    pub trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 impl Ctx {
     /// Builds the shared limits from config. Tests can override the slug source.
     pub fn new(config: Config, store: Store) -> Ctx {
         Ctx {
+            // `validate` refuses a list that does not parse before we get
+            // here; a config that skipped it believes no proxy at all.
+            trusted_proxies: config.trusted_nets().unwrap_or_default(),
             limiter: RateLimiter::new(config.rate_per_minute, config.rate_burst),
             read_limiter: RateLimiter::new(config.read_rate_per_min, config.read_burst),
             bans: BanList::new(),
@@ -260,6 +266,15 @@ fn bannable(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether `net` shares an address with a network in `trusted`. Two CIDR
+/// networks either nest or are disjoint, so one holds the other's first
+/// address exactly when they overlap.
+fn holds_trusted_proxy(trusted: &[ipnet::IpNet], net: ipnet::IpNet) -> bool {
+    trusted
+        .iter()
+        .any(|t| t.contains(&net.network()) || net.contains(&t.network()))
+}
+
 /// Tracks rate-limit refusals per source and, past `autoban_threshold`
 /// refusals inside `autoban_window_secs`, writes a real ban row with
 /// fail2ban-style escalating duration. No-op when autoban is disabled
@@ -333,6 +348,15 @@ pub async fn note_rate_refusal(ctx: &Arc<Ctx>, ip: IpAddr, tier: Admit) {
         );
         return;
     }
+    // Every fallback of client_ip charges the clients behind a proxy to the
+    // proxy itself, and a ban on it takes the site down.
+    if holds_trusted_proxy(&ctx.trusted_proxies, net) {
+        tracing::warn!(
+            "{net} crossed the auto-ban threshold at {strikes} strikes; not banning, \
+             the network holds a trusted proxy"
+        );
+        return;
+    }
 
     let minutes = escalated_minutes(
         ctx.config.autoban_minutes,
@@ -348,7 +372,16 @@ pub async fn note_rate_refusal(ctx: &Arc<Ctx>, ip: IpAddr, tier: Admit) {
     // tier already names the /48, and its strikes are recorded against that
     // /48's own offense row rather than the promoted one.
     // The four-sibling threshold is fixed; make it configurable if needed.
-    if let Some(key48) = source_key48(key_ip).filter(|_| prefix != 48) {
+    // A /48 that holds a trusted proxy is never promoted to; the /64 is
+    // banned instead.
+    let key48 = source_key48(key_ip).filter(|&k| {
+        prefix != 48
+            && !holds_trusted_proxy(
+                &ctx.trusted_proxies,
+                ipnet::IpNet::new(IpAddr::V6(k), 48).unwrap().trunc(),
+            )
+    });
+    if let Some(key48) = key48 {
         let st = ctx.store.clone();
         let own = net.to_string();
         match tokio::task::spawn_blocking(move || st.count_sibling_autobans48(key48, &own, now))

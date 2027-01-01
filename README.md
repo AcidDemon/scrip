@@ -172,10 +172,19 @@ listen_tcp  = ["[::]:9999", "0.0.0.0:9999"]
 listen_http = ["127.0.0.1:8080"]
 ```
 
-Put a reverse proxy in front for TLS and point `base_url` at it. scrip trusts
-`X-Forwarded-For` only when the connection comes from loopback, so the proxy
-has to be local. [`deploy/`](deploy/) has a hardened systemd unit and an
-nftables ruleset.
+Put a reverse proxy in front for TLS and point `base_url` at it. scrip reads
+`X-Forwarded-For` only when the connection comes from a network listed in
+`trusted_proxies`, which is loopback unless you change it. It reads the header
+from the right and passes over every entry inside those networks that is not
+loopback. The first entry that is loopback or outside them is the client. A
+loopback entry always ends the walk, whatever the list says, because a relay
+on the host such as sslh or stunnel looks just like a second proxy. A proxy on
+another address, such as a container bridge, has to be listed there; each
+listed proxy must write the address its own connection came from and never
+pass a client's header on unchanged; a connection from anywhere else is keyed
+on its own address and its header is ignored. List only proxies you run:
+anyone inside a listed network can name any client address.
+[`deploy/`](deploy/) has a hardened systemd unit and an nftables ruleset.
 
 For Podman or Docker, the root `Containerfile` builds a shell-free `scratch`
 image. See [container deployment](deploy/README.md#running-in-a-container)
@@ -193,6 +202,7 @@ lives at `/etc/scrip/scrip.toml` unless `--config` says otherwise.
 | `listen_http` | `["127.0.0.1:8080"]` | HTTP listeners, empty disables HTTP |
 | `public_tcp_port` | unset | TCP port the landing page shows when a NAT or load balancer maps another port to `listen_tcp` |
 | `db_path` | `scrip.db` | SQLite file |
+| `trusted_proxies` | `["127.0.0.0/8", "::1/128"]` | networks, in CIDR form, whose `X-Forwarded-For` is believed; empty believes nobody, and a /0 is refused |
 | `max_paste_bytes` | `524288` | size cap per paste |
 | `quota_bytes` | `1073741824` | total store cap, evicts expired and half-aged pastes before refusing |
 | `retention_days` | `30` | age at which a paste is deleted |
