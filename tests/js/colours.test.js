@@ -1,0 +1,275 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { ansiLook } = require("../../assets/view.js");
+const { openPaste } = require("./stub-page.js");
+
+const E = "\x1b";
+const PLAIN = { fg: null, bg: null, bold: false, dim: false, italic: false, underline: false, inverse: false };
+const look = (style) => ansiLook({ ...PLAIN, ...style });
+const NONE = { className: "", color: "", background: "" };
+
+test("a base colour is a class, any other colour three integers", () => {
+  assert.deepEqual(look({ fg: 1 }), { ...NONE, className: "ansi-fg-1" });
+  assert.deepEqual(look({ bg: 12 }), { ...NONE, className: "ansi-bg-12" });
+  assert.deepEqual(look({ fg: [95, 135, 175], bg: [0, 0, 0] }), {
+    className: "",
+    color: "rgb(95, 135, 175)",
+    background: "rgb(0, 0, 0)",
+  });
+  assert.deepEqual(look({ fg: 9, bold: true, dim: true, italic: true, underline: true }), {
+    ...NONE,
+    className: "ansi-fg-9 ansi-bold ansi-dim ansi-italic ansi-underline",
+  });
+  assert.deepEqual(look({}), NONE);
+});
+
+test("inverse swaps the colours and draws a missing one in the theme's own", () => {
+  assert.deepEqual(look({ inverse: true }), { ...NONE, className: "ansi-fg-rev ansi-bg-rev" });
+  assert.deepEqual(look({ fg: 2, inverse: true }), { ...NONE, className: "ansi-fg-rev ansi-bg-2" });
+  assert.deepEqual(look({ fg: 1, bg: [1, 2, 3], inverse: true }), {
+    className: "ansi-bg-1",
+    color: "rgb(1, 2, 3)",
+    background: "",
+  });
+});
+
+test("a colour that is not a base number or three integers from 0 to 255 is dropped", () => {
+  const bad = [16, -1, 1.5, "1", "red; background: url(x)", [1, 2], [1, 2, 3, 4], [256, 0, 0],
+    [-1, 0, 0], [1.5, 0, 0], ["1", "2", "3"], {}, true, NaN, undefined];
+  for (const c of bad) {
+    assert.deepEqual(look({ fg: c, bg: c }), NONE, JSON.stringify(c));
+  }
+  assert.deepEqual(look({ bold: "yes", underline: 1 }), NONE);
+});
+
+function rows(page) {
+  return page.elements.c.children.filter((el) => el.classList && el.classList.contains("line"));
+}
+
+// Each row as [text, [[span text, className, inline colour], ...]].
+function colourRows(page) {
+  return rows(page).map((row) => [
+    row.textContent,
+    row.children
+      .filter((el) => el.classList)
+      .map((el) => [el.textContent, el.className, el.style.color || el.style.backgroundColor || ""]),
+  ]);
+}
+
+const CARGO = fs.readFileSync(path.join(__dirname, "fixtures/cargo-error.txt"), "utf8");
+
+test("a paste with escape sequences opens in colour, one row per line", async () => {
+  const body = `${E}[1;31merror${E}[0m: bad\n  ${E}[38;5;67mnote${E}[m\n\nend\n`;
+  const page = await openPaste({ body });
+  assert.deepEqual(colourRows(page), [
+    ["error: bad", [["error", "ansi-fg-1 ansi-bold", ""], [": bad", "", ""]]],
+    ["  note", [["  ", "", ""], ["note", "", "rgb(95, 135, 175)"]]],
+    ["\n", []],
+    ["end", [["end", "", ""]]],
+  ]);
+  const { elements } = page;
+  assert.equal(elements.facts.textContent, `${new Blob([body]).size} B · 4 lines`);
+  assert.equal(elements.c.className, "hljs lines");
+  assert.equal(elements.ansitoggle.hidden, false);
+  assert.equal(elements.ansitoggle.classList.contains("off"), false);
+  assert.equal(elements.ansitoggle.ariaPressed, "true");
+  assert.equal(elements.langpick.hidden, true);
+  assert.deepEqual(page.highlighted, [], "highlighting is off in colour");
+});
+
+test("no escape byte reaches the page, the clipboard or the status bar", async () => {
+  const page = await openPaste({ body: CARGO });
+  assert.equal(rows(page).length, 11);
+  assert.equal(page.elements.c.textContent.includes(E), false);
+  assert.equal(page.elements.facts.textContent.includes(E), false);
+  page.press("y");
+  page.press("c");
+  assert.equal(page.elements.c.innerHTML.includes(E), false);
+  page.press("y");
+  assert.equal(page.copied.length, 2);
+  for (const text of page.copied) assert.equal(text.includes(E), false);
+});
+
+test("plain is the text without escape sequences, highlighted like any paste", async () => {
+  const body = `${E}[32mfn${E}[0m main() {}\n`;
+  const page = await openPaste({ body });
+  page.elements.ansitoggle.click();
+  assert.deepEqual(page.highlighted, ["fn main() {}\n"]);
+  assert.equal(page.elements.c.innerHTML, '<span class="line">fn main() {}</span>');
+  assert.equal(page.elements.ansitoggle.classList.contains("off"), true);
+  assert.equal(page.elements.ansitoggle.ariaPressed, "false");
+  assert.equal(page.elements.langpick.hidden, false);
+  assert.equal(page.elements.facts.textContent, `${new Blob([body]).size} B · 1 lines`);
+
+  page.press("c");
+  assert.deepEqual(colourRows(page), [["fn main() {}", [["fn", "ansi-fg-2", ""], [" main() {}", "", ""]]]]);
+  assert.equal(page.elements.langpick.hidden, true);
+  assert.equal(page.elements.ansitoggle.ariaPressed, "true");
+  assert.equal(page.highlighted.length, 1, "no second highlight in colour");
+});
+
+test("copy gives the text that is shown, download the bytes of /raw", async () => {
+  const body = `${E}]0;title${E}\\${E}[1mbold${E}[0m\r\nnext\n`;
+  const page = await openPaste({ body });
+  page.press("y");
+  page.press("c");
+  page.press("y");
+  assert.deepEqual(page.copied, ["bold\r\nnext\n", "bold\r\nnext\n"]);
+  page.press("d");
+  page.press("c");
+  page.press("d");
+  assert.equal(page.downloads.length, 2);
+  for (const blob of page.downloads) assert.equal(await blob.text(), body);
+});
+
+test("a line link marks its row in colour and after switching", async () => {
+  const body = `one\n${E}[31mtwo${E}[0m\n${E}[32mthree${E}[0m\nfour\n`;
+  const page = await openPaste({ body, hash: "#L3" });
+  const hit = () => rows(page).map((r) => r.classList.contains("hit"));
+  assert.deepEqual(hit(), [false, false, true, false]);
+  assert.equal(rows(page)[2].textContent, "three");
+  page.press("c");
+  page.press("c");
+  assert.deepEqual(hit(), [false, false, true, false]);
+});
+
+test("line numbers and wrap switch in colour as on any paste", async () => {
+  const page = await openPaste({ body: `${E}[31mred${E}[0m\n` });
+  page.press("l");
+  assert.equal(page.elements.c.className, "hljs");
+  page.press("w");
+  assert.equal(page.elements.c.className, "hljs nowrap");
+  page.press("c");
+  page.press("c");
+  assert.equal(page.elements.c.className, "hljs nowrap");
+});
+
+test("rows of a capture with CRLF line ends hold no \\r and all have height", async () => {
+  const body = [
+    `${E}[1mtitle${E}[0m`,
+    "",
+    `${E}[31mred${E}[0m`,
+    "\f",
+    `${E}[32m\f${E}[0m`,
+    `progress 10%\r 50%\r${E}[32m100%${E}[0m`,
+    "last",
+    "",
+  ].join("\r\n");
+  const page = await openPaste({ body });
+  const lines = Number(/ (\d+) lines/.exec(page.elements.facts.textContent)[1]);
+  assert.equal(lines, 7);
+  assert.equal(rows(page).length, lines);
+  for (const row of rows(page)) {
+    assert.equal(row.textContent.includes("\r"), false, JSON.stringify(row.textContent));
+    assert.match(row.textContent, /[^\f]/, "a row of nothing or form feeds gets a newline");
+  }
+  assert.deepEqual(
+    rows(page).map((r) => r.textContent),
+    ["title", "\n", "red", "\f\n", "\f\n", "progress 10% 50%100%", "last"],
+  );
+  page.press("y");
+  assert.equal(page.copied[0], "title\r\n\r\nred\r\n\f\r\n\f\r\nprogress 10%\r 50%\r100%\r\nlast\r\n");
+});
+
+test("a reset after the last line break adds no line", async () => {
+  const page = await openPaste({ body: `${E}[32mok\n${E}[0m` });
+  assert.match(page.elements.facts.textContent, / 1 lines$/);
+  assert.equal(rows(page).length, 1);
+});
+
+test("a paste of escape sequences only has one empty row", async () => {
+  const page = await openPaste({ body: `${E}[31m${E}[0m` });
+  assert.deepEqual(colourRows(page), [["\n", []]]);
+  assert.match(page.elements.facts.textContent, / 1 lines$/);
+});
+
+test("over 50,000 runs the colours are off and the status bar says so", async () => {
+  // 50,001 runs, one line
+  const body = `${E}[31ma${E}[32mb`.repeat(25000) + `${E}[33mc`;
+  const page = await openPaste({ body });
+  assert.match(page.elements.facts.textContent, /· highlighting and colours off, too many colour changes$/);
+  assert.equal(page.elements.ansitoggle.hidden, true);
+  assert.equal(page.elements.langpick.hidden, true);
+  assert.equal(rows(page).length, 1);
+  assert.equal(rows(page)[0].textContent, "ab".repeat(25000) + "c");
+  page.press("c");
+  assert.equal(rows(page).length, 1, "c does nothing while the button is hidden");
+  assert.deepEqual(page.highlighted, []);
+});
+
+test("50,000 runs still show in colour", async () => {
+  const page = await openPaste({ body: `${E}[31ma${E}[32mb`.repeat(25000) });
+  assert.equal(page.elements.ansitoggle.hidden, false);
+  assert.equal(rows(page)[0].children.length, 50000);
+});
+
+test("over the highlight limits the colours are off and the status bar says so", async () => {
+  const big = await openPaste({ body: `${E}[31m${"x".repeat(128 * 1024 + 1)}${E}[0m\n` });
+  assert.match(big.elements.facts.textContent, /· highlighting and colours off, large paste$/);
+  assert.equal(big.elements.ansitoggle.hidden, true);
+  assert.equal(rows(big)[0].textContent.includes(E), false);
+
+  const many = await openPaste({ body: `${E}[32mok${E}[0m\n`.repeat(20001) });
+  assert.match(many.elements.facts.textContent, /20001 lines · highlighting and colours off, large paste$/);
+  assert.equal(rows(many).length, 20001);
+  assert.equal(rows(many)[0].textContent, "ok");
+});
+
+test("over 25,000 lines the paste is one block of text without escapes", async () => {
+  const page = await openPaste({ body: `${E}[32mok${E}[0m\n`.repeat(25001) });
+  assert.match(
+    page.elements.facts.textContent,
+    /25001 lines · highlighting, colours and line numbers off, over 25000 lines$/,
+  );
+  assert.equal(page.elements.c.textContent, "ok\n".repeat(25001));
+  assert.equal(page.elements.ansitoggle.hidden, true);
+  assert.equal(page.elements.linestoggle.hidden, true);
+});
+
+test("a paste without escape sequences shows no button and behaves as before", async () => {
+  const body = "fn main() {}\n\tlet x = 1;\r\n";
+  const page = await openPaste({ body });
+  assert.equal(page.elements.ansitoggle.hidden, true);
+  assert.deepEqual(page.highlighted, [body]);
+  assert.equal(
+    page.elements.c.innerHTML,
+    '<span class="line">fn main() {}</span><span class="line">\tlet x = 1;\r</span>',
+  );
+  assert.equal(page.elements.facts.textContent, "26 B · 2 lines");
+  page.press("c");
+  assert.deepEqual(page.highlighted, [body], "c does nothing");
+  page.press("y");
+  assert.deepEqual(page.copied, [body]);
+  assert.equal(page.elements.langpick.hidden, false);
+});
+
+test("the status bar over the limits is unchanged without escape sequences", async () => {
+  const big = await openPaste({ body: "x".repeat(128 * 1024 + 1) });
+  assert.match(big.elements.facts.textContent, /· highlighting off, large paste$/);
+  const many = await openPaste({ body: "ok\n".repeat(25001) });
+  assert.match(many.elements.facts.textContent, /· highlighting and line numbers off, over 25000 lines$/);
+});
+
+test("without ansi.js a paste shows as it did before colours", async () => {
+  const body = `${E}[31mred${E}[0m\n`;
+  const page = await openPaste({ body, ansi: false });
+  assert.equal(page.elements.ansitoggle.hidden, true);
+  assert.deepEqual(page.highlighted, [body]);
+  page.press("y");
+  assert.deepEqual(page.copied, [body]);
+});
+
+test("the theme picks the terminal colours for a light or a dark theme", async () => {
+  const dark = await openPaste({ body: "x" });
+  assert.equal(dark.body.classList.contains("light"), false);
+  const light = await openPaste({ body: "x", saved: { "scrip-theme": "solarized-light" } });
+  assert.equal(light.body.classList.contains("light"), true);
+  light.elements.themepick.value = "nord";
+  light.elements.themepick.dispatch("change");
+  assert.equal(light.body.classList.contains("light"), false);
+  light.elements.themepick.value = "catppuccin-latte";
+  light.elements.themepick.dispatch("change");
+  assert.equal(light.body.classList.contains("light"), true);
+});

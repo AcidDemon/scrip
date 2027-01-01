@@ -22,6 +22,17 @@
     if (typeof t === "string" && /^[0-9]{1,15}$/.test(t)) t = Number(t);
     return Number.isSafeInteger(t) ? t : NaN;
   }
+  function baseColour(c) {
+    return Number.isInteger(c) && c >= 0 && c <= 15;
+  }
+  // "rgb(r, g, b)" from three integers 0-255, else "".
+  function rgb(c) {
+    if (!Array.isArray(c) || c.length !== 3) return "";
+    for (var k = 0; k < 3; k++) {
+      if (!Number.isInteger(c[k]) || c[k] < 0 || c[k] > 255) return "";
+    }
+    return "rgb(" + c[0] + ", " + c[1] + ", " + c[2] + ")";
+  }
   var lib = {
     LANGS_REST: LANGS_REST,
     extFor: function (name) {
@@ -62,6 +73,28 @@
     serverNow: function (dateHeader, localMs) {
       var ms = typeof dateHeader === "string" ? Date.parse(dateHeader) : NaN;
       return Math.floor((isNaN(ms) ? localMs : ms) / 1000);
+    },
+    // How a run of ansi.js looks: the classes of view.css for the base
+    // colours and the text styles, and inline colours for the rest. Every
+    // class name is fixed here and every inline colour is three integers.
+    // Inverse swaps the colours; a default one becomes the theme's own.
+    ansiLook: function (style) {
+      var fg = style.fg, bg = style.bg, cls = [];
+      if (style.inverse === true) {
+        fg = style.bg;
+        bg = style.fg;
+        if (fg === null) cls.push("ansi-fg-rev");
+        if (bg === null) cls.push("ansi-bg-rev");
+      }
+      var look = { className: "", color: "", background: "" };
+      if (baseColour(fg)) cls.push("ansi-fg-" + fg); else look.color = rgb(fg);
+      if (baseColour(bg)) cls.push("ansi-bg-" + bg); else look.background = rgb(bg);
+      if (style.bold === true) cls.push("ansi-bold");
+      if (style.dim === true) cls.push("ansi-dim");
+      if (style.italic === true) cls.push("ansi-italic");
+      if (style.underline === true) cls.push("ansi-underline");
+      look.className = cls.join(" ");
+      return look;
     }
   };
   if (typeof module !== "undefined" && module.exports) { module.exports = lib; return; }
@@ -112,6 +145,8 @@
       if (userLink) userLink.disabled = true;
     }
     document.body.style.background = t.bg;
+    // view.css picks the terminal colours for a light or a dark theme.
+    document.body.classList.toggle("light", !t.dark);
     bar.style.background = t.bg;
     bar.style.color = t.fg;
     bar.style.borderTopColor = t.dark ? "rgba(255,255,255,0.15)" : "rgba(0,0,0,0.15)";
@@ -156,6 +191,15 @@
   var langPick = document.getElementById("langpick");
   var raw = "";
   var expiry = "";
+  // Without ansi.js a paste shows as it did before colours.
+  var ansi = typeof ScripAnsi === "object" && ScripAnsi ? ScripAnsi : null;
+  var ansiBtn = document.getElementById("ansitoggle");
+  var hasAnsi = false;
+  // What the page shows and copy copies: raw without escape sequences.
+  var shown = "";
+  // The runs of ansi.js when the paste can be shown in colour, else null.
+  var runs = null;
+  var colours = false;
 
   document.getElementById("rawlink").href = "/raw/" + slug;
 
@@ -186,6 +230,10 @@
     applyWrap();
   });
   applyWrap();
+  ansiBtn.addEventListener("click", function () {
+    colours = !colours && runs !== null;
+    render();
+  });
 
   function writeClipboard(text) {
     // navigator.clipboard is undefined outside a secure context, which a
@@ -220,7 +268,7 @@
   }
 
   function doCopy() {
-    writeClipboard(raw)
+    writeClipboard(shown)
       .then(function () { flash("done", "copied"); })
       .catch(function () { flash("failed", "select and copy"); });
   }
@@ -361,6 +409,8 @@
   function tooBigToHighlight(t) {
     return t.length > MAX_HL_CHARS || t.split("\n").length > MAX_HL_LINES;
   }
+  // In colour each run of ansi.js is an element of its own.
+  var MAX_RUNS = 50000;
 
   // The same blocks wrapLines makes, built from the text rather than from
   // highlighter markup, so no paste byte is parsed as HTML.
@@ -378,6 +428,59 @@
     });
     c.textContent = "";
     c.appendChild(frag);
+  }
+
+  // The rows of a paste in colour: a .line per line and a span per run of
+  // ansi.js, built with createElement and textContent. A row holds no "\r",
+  // and a row that would then draw nothing gets a newline, as above.
+  function colourLines(list) {
+    var frag = document.createDocumentFragment();
+    var row = null;
+    var drawn = false;
+    var count = 0;
+    function startRow() {
+      row = document.createElement("span");
+      row.className = "line";
+      drawn = false;
+    }
+    function endRow() {
+      if (!drawn) row.appendChild(document.createTextNode("\n"));
+      frag.appendChild(row);
+      row = null;
+      count++;
+    }
+    list.forEach(function (run) {
+      if (!row) startRow();
+      var text = run.text;
+      var nl = text.charCodeAt(text.length - 1) === 10;
+      text = (nl ? text.slice(0, -1) : text).replace(/\r/g, "");
+      if (text) {
+        var el = document.createElement("span");
+        var look = lib.ansiLook(run.style);
+        if (look.className) el.className = look.className;
+        if (look.color) el.style.color = look.color;
+        if (look.background) el.style.backgroundColor = look.background;
+        el.textContent = text;
+        row.appendChild(el);
+        if (/[^\f]/.test(text)) drawn = true;
+      }
+      if (nl) endRow();
+    });
+    if (row) endRow();
+    if (!count) { startRow(); endRow(); }
+    c.textContent = "";
+    c.appendChild(frag);
+  }
+
+  // Runs once, when the paste has loaded. A paste with escape sequences
+  // starts in colour when its runs fit under the limits.
+  function readAnsi() {
+    hasAnsi = ansi !== null && raw.indexOf("\x1b") >= 0;
+    var parsed = hasAnsi ? ansi.parse(raw, MAX_RUNS) : null;
+    shown = parsed ? parsed.text : raw;
+    runs = parsed && !tooBigToHighlight(shown) ? parsed.runs : null;
+    colours = runs !== null;
+    ansiBtn.hidden = runs === null;
   }
 
   function humanBytes(n) {
@@ -403,29 +506,42 @@
 
   function render() {
     c.className = "";
-    c.textContent = raw;
+    c.textContent = shown;
     // Clear highlight.js's marker so it can highlight again after a language change.
     delete c.dataset.highlighted;
     // Trailing newline trimmed first, or the count is one ahead of the rows
     // wrapLines renders.
-    var lines = raw.replace(/\n$/, "").split("\n");
+    var lines = shown.replace(/\n$/, "").split("\n");
     var parts = [humanBytes(new Blob([raw]).size), lines.length + " lines"];
     if (expiry) parts.push(expiry);
+    // Escape sequences whose colours are over the limits.
+    var coloursOff = hasAnsi && runs === null;
+    ansiBtn.classList.toggle("off", !colours);
+    ansiBtn.ariaPressed = colours ? "true" : "false";
     if (lines.length > MAX_NUMBERED_LINES) {
       c.className = "hljs";
-      parts.push("highlighting and line numbers off, over " + MAX_NUMBERED_LINES + " lines");
+      parts.push((coloursOff ? "highlighting, colours and line numbers off" :
+        "highlighting and line numbers off") + ", over " + MAX_NUMBERED_LINES + " lines");
       linesBtn.hidden = true;
       langPick.hidden = true;
       applyWrap();
       facts.textContent = parts.join(" · ");
       return;
     }
-    if (tooBigToHighlight(raw)) {
+    var big = tooBigToHighlight(shown);
+    if (colours) {
+      c.className = "hljs"; // theme colours wherever the paste sets none
+      langPick.hidden = true;
+      colourLines(runs);
+    } else if (coloursOff || big) {
       c.className = "hljs";
-      parts.push("highlighting off, large paste");
+      parts.push(!coloursOff ? "highlighting off, large paste" :
+        big ? "highlighting and colours off, large paste" :
+        "highlighting and colours off, too many colour changes");
       langPick.hidden = true;
       plainLines(lines);
     } else {
+      langPick.hidden = false;
       if (lang === "plain") {
         c.className = "hljs"; // theme colours, no tokenizer pass
         langPick.value = "plain";
@@ -453,6 +569,7 @@
     else if (e.key === "d") { doDownload(); }
     else if (e.key === "w") { wrapBtn.click(); }
     else if (e.key === "l" && !linesBtn.hidden) { linesBtn.click(); }
+    else if (e.key === "c" && !ansiBtn.hidden) { ansiBtn.click(); }
     else { return; }
     e.preventDefault();
   });
@@ -467,6 +584,7 @@
     })
     .then(function (t) {
       raw = t;
+      readAnsi();
       render();
       wireAnchors();
       if (c.querySelector(".line")) { selectLines(parseHash(), true); }

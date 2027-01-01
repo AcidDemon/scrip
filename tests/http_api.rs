@@ -129,6 +129,7 @@ async fn view_page_exists_and_missing_slug_is_404() {
         "langpick",
         "linestoggle",
         "wraptoggle",
+        "ansitoggle",
         "rawlink",
         "download",
         "copy",
@@ -1311,7 +1312,12 @@ async fn the_per_source_connection_cap_covers_the_http_door() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mutable_assets_revalidate_by_etag() {
     let sv = serve(|_| {}).await;
-    for path in ["/assets/view.js", "/assets/view.css", "/assets/landing.js"] {
+    for path in [
+        "/assets/view.js",
+        "/assets/view.css",
+        "/assets/landing.js",
+        "/assets/ansi.js",
+    ] {
         let (st, h, body) = get(sv.port, path);
         assert_eq!(st, 200, "{path}");
         assert_eq!(h.get("cache-control").map(String::as_str), Some("no-cache"));
@@ -1384,6 +1390,52 @@ async fn the_log_grammar_is_served_and_loaded() {
     let (_, _, page) = get(sv.port, &format!("/{slug}"));
     let page = String::from_utf8(page).unwrap();
     assert!(page.contains("/assets/log.js"), "{page:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ansi_parser_is_served_before_the_viewer_and_ban_gated() {
+    let sv = serve(|_| {}).await;
+    let (st, h, body) = get(sv.port, "/assets/ansi.js");
+    assert_eq!(st, 200);
+    assert_eq!(h["content-type"], "application/javascript; charset=utf-8");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    let js = String::from_utf8(body).unwrap();
+    assert!(js.contains("root.ScripAnsi = api"), "{js:?}");
+
+    // view.js reads the parser's global when it starts, so the shell has to
+    // load ansi.js first.
+    let (_, _, body) = post(sv.port, b"hello", "");
+    let slug = String::from_utf8(body)
+        .unwrap()
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let (_, _, page) = get(sv.port, &format!("/{slug}"));
+    let page = String::from_utf8(page).unwrap();
+    let ansi = page.find(r#"<script src="/assets/ansi.js">"#);
+    let view = page.find(r#"<script src="/assets/view.js">"#);
+    assert!(ansi.is_some() && view.is_some() && ansi < view, "{page:?}");
+
+    // A banned source gets the same 403 as for the other assets.
+    sv.ctx
+        .bans
+        .replace(vec![("203.0.113.0/24".parse().unwrap(), None)]);
+    let (st, _, _) = request(
+        sv.port,
+        "GET /assets/ansi.js HTTP/1.0\r\nHost: t.local\r\nX-Forwarded-For: 203.0.113.9\r\n\r\n",
+        b"",
+    );
+    assert_eq!(st, 403);
+    let (st, _, _) = request(
+        sv.port,
+        "GET /assets/view.js HTTP/1.0\r\nHost: t.local\r\nX-Forwarded-For: 203.0.113.9\r\n\r\n",
+        b"",
+    );
+    assert_eq!(st, 403);
+    let (st, _, _) = get(sv.port, "/assets/ansi.js");
+    assert_eq!(st, 200, "an unbanned client still gets it");
 }
 
 fn raw_req(

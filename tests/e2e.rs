@@ -839,13 +839,13 @@ fn full_journey_tcp_paste_to_browser_view() {
     assert_eq!(raw, payload);
 
     // every asset the served page links actually resolves (hl.js, nix.js,
-    // log.js, view.js, view.css, and the default theme)
+    // log.js, ansi.js, view.js, view.css, and the default theme)
     let page = String::from_utf8_lossy(&page);
     let linked: Vec<&str> = page
         .split('"')
         .filter(|s| s.starts_with("/assets/"))
         .collect();
-    assert_eq!(linked.len(), 6, "{linked:?}");
+    assert_eq!(linked.len(), 7, "{linked:?}");
     for a in linked {
         let (st, _, body) = http_get(sv.http_port, a);
         assert_eq!(st, 200, "{a}");

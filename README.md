@@ -112,6 +112,18 @@ range: the URL becomes `#L7-L9` and opens scrolled there. The bar also carries
 soft wrap, line numbers, raw, download, copy, and seven themes. Keys: `y` copy,
 `r` raw, `d` download, `w` wrap, `l` line numbers.
 
+A paste with ANSI escape sequences, such as the colour codes that `cargo`,
+`ls --color=always` and many test runners print, opens in colour with
+highlighting off. The colours button in the bar, or `c`, switches to plain
+text, highlighted like any other paste. The sequences never show: copy gives
+the text without them, while raw and download keep the exact bytes. Cursor
+movement, window titles and other sequences that set no colour are removed and
+do nothing, so a progress bar that redraws its line shows every step side by
+side. Colours stop where highlighting does, past 128 Ki characters or 20,000
+lines, and when a paste would need more than 50,000 spans, one per stretch of
+one style on a line. The status bar then says colours are off, and the text
+shows without its escape sequences.
+
 <p align="center">
   <img alt="the viewer page showing highlighted Rust" src="docs/img/viewer.png" width="820">
 </p>
