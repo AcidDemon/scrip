@@ -357,9 +357,10 @@ that buffer without a copy. Every other content type is stored as received, incl
 that type too.
 
 `client/scrip`, the command line client, is a POSIX `sh` script that needs
-only curl. It is compiled in and served at `/assets/scrip`. The server writes
-its `base_url` between the quotes of the script's `default_url=''` line only
-when `base_url` matches `^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$`,
+curl, and age for encrypted pastes. It is compiled in and served at
+`/assets/scrip`. The server writes its `base_url` between the quotes of
+the script's `default_url=''` line only when `base_url` matches
+`^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$`,
 the check behind `tcp_delete_hint`, because nothing that could end a
 single-quoted shell word gets through it. Otherwise the line stays empty and
 the user sets `SCRIP_URL`, which the script checks against the same pattern.
@@ -386,6 +387,29 @@ slug, is the only value written into that page per request. Opening the
 page, a link preview of it and any HEAD request consume nothing. Only a read
 of `/raw/<slug>` deletes the paste: the button's POST, or any GET or POST
 such as one from curl.
+
+`scrip -e` and `scrip get` encrypt end to end, and age does all of the
+cryptography. The script has none of its own and no fallback. `-e` makes a
+new key with `age-keygen`, gets its recipient from `age-keygen -y`, encrypts
+to it in ASCII armour and pastes the armour like any other paste. The link it
+prints carries the secret key after `#`, which browsers and curl keep to
+themselves, so the server stores ciphertext and never sees the key.
+`scrip get` cuts the fragment off first, checks the rest of the link against
+the `SCRIP_URL` pattern and the slug pattern above, and fetches `/raw/<slug>`
+with a curl config on standard input. It prints a body whose first line is
+not exactly `-----BEGIN AGE ENCRYPTED FILE-----` byte for byte, without age.
+Otherwise it takes the fragment as a key only in the exact shape that
+`age-keygen` writes, hands it to `age -d -i -` on standard input, and age
+writes the plaintext straight to stdout. The key is never an argument or in
+the environment, and scrip writes it to no file. Each run works in a folder
+of its own, `run.<pid>` in the state folder, made with a `mkdir` that fails
+if the name exists and removed on every exit. TMPDIR points into it, so that
+a shell that keeps here-documents in files (mksh, ksh, bash before 5.1) keeps
+them there. A run killed with SIGKILL leaves its folder behind, and the next
+`-e` or `get` removes the folders of runs whose process is gone. The server
+deletes a burn paste when it is read, so when decryption fails scrip copies
+its armour to `kept/<slug>.age` in the state folder, mode 600, before the
+folder goes.
 
 This origin serves anonymous hostile content, so the viewer is built defensively:
 
@@ -486,7 +510,7 @@ it.
 | property (proptest) | any chunking reassembles byte-identical, a file without CRLF and its boundary in it leaves a multipart upload byte-identical, slug distribution passes chi-square, the bucket never exceeds burst or goes negative, CIDR containment agrees with a reference implementation, a leading line always disarms the probe check |
 | integration | store against a temp DB: concurrent inserts on the PRIMARY KEY, quota refusal at the boundary, the reaper deleting exactly the expired rows |
 | API contract | the router on an ephemeral port: status codes, content types, CSP and nosniff on every response, the slug gate, 413 on oversize bodies |
-| client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token in the arguments of any program |
+| client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token or key in the arguments of any program; with `age` on the PATH, else skipped with a message: encrypted round trips, wrong keys, kept burn pastes, a hostile server on `get`, no key in any request, and nothing left behind, also after SIGKILL |
 | end-to-end | the release binary as a child process, driven over real sockets, including misbehaving clients, SIGTERM mid-connection, and every startup failure mode |
 | security | traversal and injection slugs, ban enforcement timing, rate limits per /32 and per /64, slowloris, an assertion that paste bytes never reach a `text/html` body, and that opening a burn paste's page never reads it |
 | fuzz | cargo-fuzz over the read loop, slug routing, the TOML loader, duration parsing, X-Forwarded-For, the PROXY protocol parser, and the multipart parser |
