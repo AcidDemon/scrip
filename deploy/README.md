@@ -235,7 +235,9 @@ loopback entry always ends the walk. Clients that come in through sslh,
 stunnel, a Tor onion service or an SSH tunnel all count as one loopback
 source, as they did before `trusted_proxies` existed. To tell them apart, the
 relay has to keep the source address, with sslh `--transparent` or the PROXY
-protocol towards the proxy. If you run two proxies of your own on one host,
+protocol towards the proxy. The same goes for relays in front of scrip's own
+TCP port, see [PROXY protocol on the TCP port](#proxy-protocol-on-the-tcp-port).
+If you run two proxies of your own on one host,
 let the inner one pass the header on without adding an entry, or let the two
 talk over an address that is not loopback and list that address. The inner
 proxy of the first way is the one listed proxy that writes no entry: it is
@@ -243,6 +245,72 @@ listed through loopback and passes on what the outer proxy wrote. In both
 cases, nothing but the outer proxy may reach the inner one, and nothing else
 may connect from the listed address. A relay that does would let its clients
 choose their address again.
+
+## PROXY protocol on the TCP port
+
+Behind HAProxy, an nginx `stream` block or a cloud load balancer, every TCP
+paste comes from the proxy's address, so all users share one rate limit, one
+paste cap and one ban. With the PROXY protocol, the proxy writes the
+client's address in a short header at the start of each connection. Say the
+proxy runs on 10.89.0.2 and scrip on 10.89.0.5, with the HTTP proxy on
+scrip's own host. Turn the option on and add the TCP proxy to the list:
+
+```toml
+tcp_proxy_protocol = true
+trusted_proxies = ["127.0.0.0/8", "::1/128", "10.89.0.2/32"]
+```
+
+HAProxy, on the server line of the backend:
+
+```
+server scrip 10.89.0.5:9999 send-proxy-v2
+```
+
+nginx:
+
+```nginx
+stream {
+    server {
+        listen 9999;
+        proxy_pass 10.89.0.5:9999;
+        proxy_protocol on;
+    }
+}
+```
+
+With the option on, every address in `trusted_proxies` is believed about who
+the client is. List only the proxy. The list is the same one the HTTP side
+uses for `X-Forwarded-For`, so while the HTTP proxy connects over loopback,
+loopback stays listed for the TCP port too, and a plain `nc localhost 9999`
+on the host is closed for want of a header.
+
+Turn the option on only when everything that can reach the TCP port from a
+listed address writes the header. sslh, stunnel, a Tor onion service or an
+SSH tunnel that hands connections to the port without one lets each of its
+clients write a header of its own: the client then chooses the address it is
+counted as, and whose network gets banned. With the default list, that is
+anything on the host. scrip cannot tell such a relay from the proxy. This is
+the TCP side of [the relay case on the HTTP side](#reverse-proxy); here the
+relay has to write the header itself, or the option stays off.
+
+What scrip does with the option on:
+
+- A connection from a listed address has to start with a version 1 or
+  version 2 header. A connection that sends none, a malformed one or one that is too
+  long is closed without a reply, and a warning is logged at most once in ten
+  seconds. The header has 5 seconds to arrive, or `idle_timeout_secs` if that
+  is shorter.
+- The address in the header is the source for the ban, the connection cap,
+  the rate limit, the paste cap and the log line. It is checked like any
+  other source: no automatic ban covers a network that holds a listed proxy,
+  and a loopback address in the header counts as loopback.
+- A version 2 `LOCAL` header, which a proxy sends for its own health checks, a
+  version 1 `UNKNOWN` line, and any family but TCP over IPv4 or IPv6 leave
+  the proxy as the source.
+- The header is not part of the paste and does not count against
+  `max_paste_bytes`. The total deadline still counts from the connect.
+- A connection from an address that is not listed is read as before. A
+  header it sends becomes the first line of its paste.
 
 ## Logging
 

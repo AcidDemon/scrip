@@ -44,6 +44,19 @@ These documented behaviors are out of scope:
   /0 is refused at startup. A report that a trusted network chosen by the
   operator can spoof addresses is out of scope; a way to make scrip believe
   an address written by a host outside those networks is in scope.
+- a PROXY protocol header being believed on the TCP port from the networks in
+  `trusted_proxies` when the operator turns on `tcp_proxy_protocol` (off by
+  default). Every listed address is then believed about who the client is,
+  so the list should hold only the proxy. scrip cannot tell the proxy from a
+  relay on a listed address that writes no header, such as sslh, stunnel, a
+  Tor onion service or an SSH tunnel; a client behind one can write its own
+  header and choose its address. With the default list, that is anything on
+  the host, and the documented rule is to turn the option on only when
+  everything that can reach the TCP port from a listed address writes the
+  header. A way to make scrip parse a header with the option off, or from a
+  peer outside the list, is in scope, and so is a header that makes the
+  parser read past its bounds (107 bytes for version 1, 16 plus at most 512
+  for version 2) or lose paste bytes that follow it.
 
 ## Deployment
 
