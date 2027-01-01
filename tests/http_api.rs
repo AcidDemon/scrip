@@ -76,6 +76,15 @@ async fn headers_are_exact_on_every_route() {
         "theme-nord.css",
         "theme-catppuccin-latte.css",
         "theme-catppuccin-mocha.css",
+        "theme-catppuccin-frappe.css",
+        "theme-catppuccin-macchiato.css",
+        "theme-dracula.css",
+        "theme-everforest-dark.css",
+        "theme-gruvbox-dark.css",
+        "theme-kanagawa.css",
+        "theme-one-dark.css",
+        "theme-rose-pine.css",
+        "theme-tokyo-night.css",
     ] {
         let path = vendored(file);
         let (st, h, _) = get(sv.port, &path);

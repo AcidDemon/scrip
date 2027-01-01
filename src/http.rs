@@ -58,7 +58,7 @@ const CSS: &str = "text/css; charset=utf-8";
 
 /// Third-party files, served immutable under `/assets/<VENDORED_TAG>/`.
 #[rustfmt::skip]
-const VENDORED: [(&str, &str, &str); 9] = [
+const VENDORED: [(&str, &str, &str); 18] = [
     ("hl.js", JS, include_str!("../assets/highlight.min.js")),
     ("nix.js", JS, include_str!("../assets/nix.min.js")),
     ("theme-github-light.css", CSS, include_str!("../assets/theme-github-light.css")),
@@ -68,6 +68,15 @@ const VENDORED: [(&str, &str, &str); 9] = [
     ("theme-nord.css", CSS, include_str!("../assets/theme-nord.css")),
     ("theme-catppuccin-latte.css", CSS, include_str!("../assets/theme-catppuccin-latte.css")),
     ("theme-catppuccin-mocha.css", CSS, include_str!("../assets/theme-catppuccin-mocha.css")),
+    ("theme-catppuccin-frappe.css", CSS, include_str!("../assets/theme-catppuccin-frappe.css")),
+    ("theme-catppuccin-macchiato.css", CSS, include_str!("../assets/theme-catppuccin-macchiato.css")),
+    ("theme-dracula.css", CSS, include_str!("../assets/theme-dracula.css")),
+    ("theme-everforest-dark.css", CSS, include_str!("../assets/theme-everforest-dark.css")),
+    ("theme-gruvbox-dark.css", CSS, include_str!("../assets/theme-gruvbox-dark.css")),
+    ("theme-kanagawa.css", CSS, include_str!("../assets/theme-kanagawa.css")),
+    ("theme-one-dark.css", CSS, include_str!("../assets/theme-one-dark.css")),
+    ("theme-rose-pine.css", CSS, include_str!("../assets/theme-rose-pine.css")),
+    ("theme-tokyo-night.css", CSS, include_str!("../assets/theme-tokyo-night.css")),
 ];
 
 /// Hash of every vendored file. Swapping any of them moves all their URLs,

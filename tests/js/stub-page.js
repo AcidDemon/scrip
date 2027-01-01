@@ -137,6 +137,7 @@ async function openPaste({
       return localMs;
     }
   }
+  const head = stubElement("head");
   const context = {
     document: {
       getElementById: element,
@@ -150,7 +151,7 @@ async function openPaste({
       addEventListener(type, fn) {
         if (type === "keydown") keydown.push(fn);
       },
-      head: { appendChild() {} },
+      head,
       body: stubElement("body"),
     },
     window: {
@@ -213,7 +214,7 @@ async function openPaste({
   const press = (key) => {
     for (const fn of keydown) fn({ key, target: { tagName: "BODY" }, preventDefault() {} });
   };
-  return { elements, storage, press, copied, downloads, highlighted, detected, body: context.document.body };
+  return { elements, head, storage, press, copied, downloads, highlighted, detected, body: context.document.body };
 }
 
 module.exports = { openPaste };

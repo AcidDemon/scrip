@@ -122,6 +122,15 @@
     "solarized-dark": { file: "theme-solarized-dark.css", dark: true, bg: "#002b36", fg: "#93a1a1" },
     nord: { file: "theme-nord.css", dark: true, bg: "#2e3440", fg: "#d8dee9" },
     "catppuccin-latte": { file: "theme-catppuccin-latte.css", dark: false, bg: "#eff1f5", fg: "#4c4f69" },
+    "catppuccin-frappe": { file: "theme-catppuccin-frappe.css", dark: true, bg: "#303446", fg: "#c6d0f5" },
+    "catppuccin-macchiato": { file: "theme-catppuccin-macchiato.css", dark: true, bg: "#24273a", fg: "#cad3f5" },
+    "dracula": { file: "theme-dracula.css", dark: true, bg: "#282936", fg: "#e9e9f4" },
+    "everforest-dark": { file: "theme-everforest-dark.css", dark: true, bg: "#2d353b", fg: "#d3c6aa" },
+    "gruvbox-dark": { file: "theme-gruvbox-dark.css", dark: true, bg: "#282828", fg: "#d5c4a1" },
+    "kanagawa": { file: "theme-kanagawa.css", dark: true, bg: "#1f1f28", fg: "#dcd7ba" },
+    "one-dark": { file: "theme-one-dark.css", dark: true, bg: "#282c34", fg: "#abb2bf" },
+    "rose-pine": { file: "theme-rose-pine.css", dark: true, bg: "#191724", fg: "#e0def4" },
+    "tokyo-night": { file: "theme-tokyo-night.css", dark: true, bg: "#1a1b26", fg: "#9aa5ce" },
     "catppuccin-mocha": { file: "theme-catppuccin-mocha.css", dark: true, bg: "#1e1e2e", fg: "#cdd6f4" }
   };
   // Matches the <link> in view.html, so no second stylesheet loads on a

@@ -226,7 +226,7 @@ async function hidingColours() {
     const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
     cases.push({ sgr: `38;2;${r};${g};${b}`, look: ["", `rgb(${r}, ${g}, ${b})`], theme: name });
   }
-  assert.equal(cases.length, 3 + 7);
+  assert.equal(cases.length, 3 + 16);
   return cases;
 }
 
