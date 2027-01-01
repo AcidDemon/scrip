@@ -356,6 +356,41 @@ This origin serves anonymous hostile content, so the viewer is built defensively
 highlight.js and its themes are embedded in the binary with `include_str!`, so
 the viewer pulls nothing from a CDN and the CSP can stay this tight.
 
+A paste with ANSI escape sequences is shown in colour. `assets/ansi.js` reads
+the paste in one pass and knows nothing of the page. SGR sequences set
+foreground, background, bold, dim, italic, underline and inverse. Every other
+escape sequence is removed and changes nothing: the rest of CSI, OSC and the
+other strings (DCS, SOS, PM, APC) up to BEL or ST, and ESC with one character
+after any intermediate characters, such as the `(` of `ESC ( B`. A sequence
+that never ends is cut at 256 characters or at the line break. The parser
+returns the text without its sequences, and the same text as runs of one style
+each, never more runs than sequences plus lines.
+
+view.js builds one `.line` per line and one span per run with `createElement`
+and `textContent`. A row leaves out every carriage return, and a row that is
+then empty or holds only form feeds ends in a newline, so it keeps the height
+of a line. The 16 base colours are classes in `view.css`, one palette for the
+light themes and one for the dark, and the backgrounds have colours of their
+own. A background also sets the colour of the text on it, white or black,
+whichever reads better, and black or white text on a background is drawn in
+pure black or white. Grey text on black keeps its grey, which reads there.
+`tests/js/palette.test.js` checks the contrast in every theme. The rest of
+the 256-colour table and true colour are set through
+`element.style` from three integers the parser computed; the CSP allows that,
+while it forbids a `style` attribute in markup.
+No text from a paste becomes part of a class name or a colour. Colours are
+drawn only under the highlighting limits and up to 50,000 runs; past either,
+the text shows without its sequences, the way any large paste does. Rendering
+on the server is still not done: the server neither highlights nor colours,
+and `/raw` keeps the exact bytes, sequences included.
+
+The colours come from the paste, so a paste can draw text in the colour of its
+background, such as black on black or the exact background of a theme, and
+the reader does not see it. Copy therefore switches to plain text before it
+writes to the clipboard. Plain text takes its colours from the theme and the
+highlighter and none from the paste, so everything copy puts on the clipboard
+is on the page to read, also when the write fails.
+
 One constraint for the future: if this origin ever gains cookies or auth,
 pastes have to move to a separate origin first.
 

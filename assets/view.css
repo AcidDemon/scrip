@@ -65,7 +65,7 @@ code {
 #copy.done { opacity: 1; color: #7ee787; border-color: #7ee787; }
 #copy.failed { opacity: 1; color: #f85149; border-color: #f85149; }
 #copy.done svg, #copy.failed svg { display: none; }
-#wraptoggle.off, #linestoggle.off { opacity: 0.35; }
+#wraptoggle.off, #linestoggle.off, #ansitoggle.off { opacity: 0.35; }
 #themepick {
   font: inherit;
   color: inherit;
@@ -121,3 +121,96 @@ code {
 /* `#bar button` sets a display, which beats the browser's own [hidden]
    rule, so a bar control that render hides stayed on the page. */
 #bar [hidden] { display: none; }
+
+/* Terminal colours of a paste with escape sequences, set by view.js from
+   assets/ansi.js: the 16 base colours, first for the dark themes, then for
+   the light ones. Each background also sets the colour of the text on it,
+   white or black, whichever reads better, at 4.5:1 or more. The text
+   colours come after the backgrounds, so a text colour the paste sets wins.
+   On the background of every theme of its kind, every text colour reads at
+   4.5:1 or more, except black on the dark themes and both whites on the
+   light ones, which keep 3:1. Red and yellow text on black read at 3:1 or
+   more, and so does blue text on green on the light themes: ls draws broken
+   links, pipes, devices and folders anyone may write to that way. -rev is
+   what inverse draws where the paste set no colour, in GitHub's colours for
+   every dark and every light theme. tests/js/palette.test.js checks these
+   numbers. */
+#c .ansi-bg-0 { background-color: #000000; color: #ffffff; }
+#c .ansi-bg-1 { background-color: #da3633; color: #ffffff; }
+#c .ansi-bg-2 { background-color: #238636; color: #ffffff; }
+#c .ansi-bg-3 { background-color: #9e6a03; color: #ffffff; }
+#c .ansi-bg-4 { background-color: #1f6feb; color: #ffffff; }
+#c .ansi-bg-5 { background-color: #8957e5; color: #ffffff; }
+#c .ansi-bg-6 { background-color: #1b7c83; color: #ffffff; }
+#c .ansi-bg-7 { background-color: #b1bac4; color: #000000; }
+#c .ansi-bg-8 { background-color: #6e7681; color: #ffffff; }
+#c .ansi-bg-9 { background-color: #ffa198; color: #000000; }
+#c .ansi-bg-10 { background-color: #56d364; color: #000000; }
+#c .ansi-bg-11 { background-color: #e3b341; color: #000000; }
+#c .ansi-bg-12 { background-color: #79c0ff; color: #000000; }
+#c .ansi-bg-13 { background-color: #d2a8ff; color: #000000; }
+#c .ansi-bg-14 { background-color: #56d4dd; color: #000000; }
+#c .ansi-bg-15 { background-color: #ffffff; color: #000000; }
+#c .ansi-fg-0 { color: #7d8590; }
+#c .ansi-fg-1 { color: #ff7b72; }
+#c .ansi-fg-2 { color: #3fb950; }
+#c .ansi-fg-3 { color: #d29922; }
+#c .ansi-fg-4 { color: #58a6ff; }
+#c .ansi-fg-5 { color: #bc8cff; }
+#c .ansi-fg-6 { color: #39c5cf; }
+#c .ansi-fg-7 { color: #b1bac4; }
+#c .ansi-fg-8 { color: #979fa8; }
+#c .ansi-fg-9 { color: #ffa198; }
+#c .ansi-fg-10 { color: #56d364; }
+#c .ansi-fg-11 { color: #e3b341; }
+#c .ansi-fg-12 { color: #79c0ff; }
+#c .ansi-fg-13 { color: #d2a8ff; }
+#c .ansi-fg-14 { color: #56d4dd; }
+#c .ansi-fg-15 { color: #ffffff; }
+#c .ansi-fg-rev { color: #0d1117; }
+#c .ansi-bg-rev { background-color: #c9d1d9; }
+body.light #c .ansi-bg-0 { background-color: #000000; color: #ffffff; }
+body.light #c .ansi-bg-1 { background-color: #cf222e; color: #ffffff; }
+body.light #c .ansi-bg-2 { background-color: #aceebb; color: #000000; }
+body.light #c .ansi-bg-3 { background-color: #9a6700; color: #ffffff; }
+body.light #c .ansi-bg-4 { background-color: #0969da; color: #ffffff; }
+body.light #c .ansi-bg-5 { background-color: #8250df; color: #ffffff; }
+body.light #c .ansi-bg-6 { background-color: #1b7c83; color: #ffffff; }
+body.light #c .ansi-bg-7 { background-color: #d0d7de; color: #000000; }
+body.light #c .ansi-bg-8 { background-color: #656d76; color: #ffffff; }
+body.light #c .ansi-bg-9 { background-color: #ff8182; color: #000000; }
+body.light #c .ansi-bg-10 { background-color: #4ac26b; color: #000000; }
+body.light #c .ansi-bg-11 { background-color: #eac54f; color: #000000; }
+body.light #c .ansi-bg-12 { background-color: #54aeff; color: #000000; }
+body.light #c .ansi-bg-13 { background-color: #c297ff; color: #000000; }
+body.light #c .ansi-bg-14 { background-color: #76e3ea; color: #000000; }
+body.light #c .ansi-bg-15 { background-color: #ffffff; color: #000000; }
+body.light #c .ansi-fg-0 { color: #24292f; }
+body.light #c .ansi-fg-1 { color: #cf222e; }
+body.light #c .ansi-fg-2 { color: #116329; }
+body.light #c .ansi-fg-3 { color: #845800; }
+body.light #c .ansi-fg-4 { color: #0969da; }
+body.light #c .ansi-fg-5 { color: #7a45d6; }
+body.light #c .ansi-fg-6 { color: #136d73; }
+body.light #c .ansi-fg-7 { color: #6e7781; }
+body.light #c .ansi-fg-8 { color: #57606a; }
+body.light #c .ansi-fg-9 { color: #a40e26; }
+body.light #c .ansi-fg-10 { color: #187734; }
+body.light #c .ansi-fg-11 { color: #8c5f00; }
+body.light #c .ansi-fg-12 { color: #0a62c4; }
+body.light #c .ansi-fg-13 { color: #8747c9; }
+body.light #c .ansi-fg-14 { color: #17687a; }
+body.light #c .ansi-fg-15 { color: #7f8892; }
+body.light #c .ansi-fg-rev { color: #ffffff; }
+body.light #c .ansi-bg-rev { background-color: #24292e; }
+/* Black and white text on one of the 16 backgrounds, in every theme:
+   view.js sets these in place of ansi-fg-0, 7, 8 and 15 there, but not
+   for grey (8) on black, which keeps its grey. Grey on black, and black
+   on red, green and yellow and white on red and blue, which ls uses for
+   special files, read at 3:1 or more. */
+#c .ansi-fg-black, body.light #c .ansi-fg-black { color: #000000; }
+#c .ansi-fg-white, body.light #c .ansi-fg-white { color: #ffffff; }
+#c .ansi-bold { font-weight: bold; }
+#c .ansi-dim { opacity: 0.6; }
+#c .ansi-italic { font-style: italic; }
+#c .ansi-underline { text-decoration: underline; }
