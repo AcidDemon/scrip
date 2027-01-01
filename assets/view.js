@@ -573,7 +573,7 @@
           c.className = "language-" + lang;
           hljs.highlightElement(c);
         } else {
-          var name = hljs.highlightAuto(lib.detectSample(raw)).language;
+          var name = hljs.highlightAuto(lib.detectSample(shown)).language;
           if (name) {
             c.className = "hljs language-" + name;
             hljs.highlightElement(c);

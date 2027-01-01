@@ -110,6 +110,7 @@ async function openPaste({
   localMs = Date.now(),
   ansi = true,
   copyFails = false,
+  detect = "python",
 }) {
   const elements = {};
   const element = (id) => {
@@ -130,6 +131,7 @@ async function openPaste({
   const copied = [];
   const downloads = [];
   const highlighted = [];
+  const detected = [];
   class LocalDate extends Date {
     static now() {
       return localMs;
@@ -168,7 +170,10 @@ async function openPaste({
     },
     hljs: {
       getLanguage: () => null,
-      highlightAuto: () => ({ language: "python" }),
+      highlightAuto(text) {
+        detected.push(text);
+        return { language: detect };
+      },
       highlightElement(el) {
         highlighted.push(el.textContent);
         el.classList.add("hljs");
@@ -208,7 +213,7 @@ async function openPaste({
   const press = (key) => {
     for (const fn of keydown) fn({ key, target: { tagName: "BODY" }, preventDefault() {} });
   };
-  return { elements, storage, press, copied, downloads, highlighted, body: context.document.body };
+  return { elements, storage, press, copied, downloads, highlighted, detected, body: context.document.body };
 }
 
 module.exports = { openPaste };
