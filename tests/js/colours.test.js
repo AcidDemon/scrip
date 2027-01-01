@@ -25,14 +25,42 @@ test("a base colour is a class, any other colour three integers", () => {
   assert.deepEqual(look({}), NONE);
 });
 
-test("inverse swaps the colours and draws a missing one in the theme's own", () => {
+test("inverse swaps the colours and draws a missing one with -rev", () => {
   assert.deepEqual(look({ inverse: true }), { ...NONE, className: "ansi-fg-rev ansi-bg-rev" });
-  assert.deepEqual(look({ fg: 2, inverse: true }), { ...NONE, className: "ansi-fg-rev ansi-bg-2" });
+  assert.deepEqual(look({ bg: 3, inverse: true }), { ...NONE, className: "ansi-bg-rev ansi-fg-3" });
+  assert.deepEqual(look({ fg: [1, 2, 3], inverse: true }), {
+    className: "ansi-fg-rev",
+    color: "",
+    background: "rgb(1, 2, 3)",
+  });
   assert.deepEqual(look({ fg: 1, bg: [1, 2, 3], inverse: true }), {
     className: "ansi-bg-1",
     color: "rgb(1, 2, 3)",
     background: "",
   });
+});
+
+test("missing text on a base background takes that background's text colour", () => {
+  // jest's PASS is inverse green: the background's own black or white, not -rev
+  assert.deepEqual(look({ fg: 2, inverse: true }), { ...NONE, className: "ansi-bg-2" });
+  assert.deepEqual(look({ fg: 7, inverse: true }), { ...NONE, className: "ansi-bg-7" });
+  assert.deepEqual(look({ bg: 1 }), { ...NONE, className: "ansi-bg-1" });
+});
+
+test("black and white text on a base background take a black and a white that read on it", () => {
+  assert.deepEqual(look({ fg: 0, bg: 1 }), { ...NONE, className: "ansi-fg-black ansi-bg-1" });
+  assert.deepEqual(look({ fg: 8, bg: 2 }), { ...NONE, className: "ansi-fg-black ansi-bg-2" });
+  assert.deepEqual(look({ fg: 7, bg: 4 }), { ...NONE, className: "ansi-fg-white ansi-bg-4" });
+  assert.deepEqual(look({ fg: 15, bg: 12, bold: true }), {
+    ...NONE,
+    className: "ansi-fg-white ansi-bg-12 ansi-bold",
+  });
+  assert.deepEqual(look({ fg: 3, bg: 0, inverse: true }), { ...NONE, className: "ansi-fg-black ansi-bg-3" });
+  // any other text, or no base background: the colour as it is
+  assert.deepEqual(look({ fg: 1, bg: 0 }), { ...NONE, className: "ansi-fg-1 ansi-bg-0" });
+  assert.deepEqual(look({ fg: 0 }), { ...NONE, className: "ansi-fg-0" });
+  assert.deepEqual(look({ fg: 7, bg: [0, 0, 0] }), { ...NONE, className: "ansi-fg-7", background: "rgb(0, 0, 0)" });
+  assert.deepEqual(look({ fg: [0, 0, 0], bg: 3 }), { ...NONE, className: "ansi-bg-3", color: "rgb(0, 0, 0)" });
 });
 
 test("a colour that is not a base number or three integers from 0 to 255 is dropped", () => {
