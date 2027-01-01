@@ -141,6 +141,20 @@ test("runs in the same style are joined, style changes without text leave no run
   ]);
 });
 
+test("a long line of sequences that change nothing parses in linear time", () => {
+  // Joining a run and then reading its last character copied the whole
+  // run each time: 1 MiB of ESC[K took 26 s.
+  for (const seq of [`${E}[K`, `${E}[31m`]) {
+    const text = `${seq}x`.repeat(1 << 18);
+    const start = performance.now();
+    const r = parse(text);
+    const ms = performance.now() - start;
+    assert.ok(ms < 1000, `${JSON.stringify(seq)}: ${Math.round(ms)} ms`);
+    assert.equal(r.runs.length, 1);
+    assert.equal(r.runs[0].text, "x".repeat(1 << 18));
+  }
+});
+
 test("cursor movement and erasing are removed and change nothing", () => {
   const text = `${E}[31mred${E}[2K${E}[1G${E}[10;20H${E}[3A${E}[?25l${E}[?25h more`;
   assert.deepEqual(runs(text), [["red more", "fg1"]]);

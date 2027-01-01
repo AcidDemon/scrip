@@ -114,6 +114,9 @@
     var out = "";
     var runs = [];
     var last = null;
+    // Whether the last run can grow: it does not end a line. Read from
+    // text, because reading the run itself would copy it on every join.
+    var open = false;
     var style = PLAIN;
     var br = text.indexOf("\n");
 
@@ -132,8 +135,7 @@
         var nl = lineBreak(a);
         var end = nl !== -1 && nl < b ? nl + 1 : b;
         var piece = text.slice(a, end);
-        if (last !== null && last.style === style &&
-            last.text.charCodeAt(last.text.length - 1) !== 10) {
+        if (open && last.style === style) {
           last.text += piece;
         } else if (runs.length < room) {
           last = { text: piece, style: style };
@@ -141,6 +143,7 @@
         } else {
           runs = null;
         }
+        open = text.charCodeAt(end - 1) !== 10;
         a = end;
       }
     }
