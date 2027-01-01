@@ -27,6 +27,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: |
+          ls tests/js/*.test.js
+          node --test tests/js/*.test.js
 
   msrv:
     runs-on: ubuntu-latest

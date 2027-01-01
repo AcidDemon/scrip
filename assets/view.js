@@ -1,4 +1,29 @@
 (function () {
+  // Bundled languages, sorted; LANGS below puts "plain" first. An
+  // unavailable language would silently fall back to auto-detection.
+  var LANGS_REST = ["bash", "c", "cpp", "csharp", "css", "diff", "go", "graphql",
+    "java", "javascript", "json", "kotlin", "less", "log", "lua", "makefile",
+    "markdown", "nix", "objectivec", "perl", "php", "python", "r", "ruby", "rust",
+    "scss", "shell", "sql", "swift", "toml", "typescript", "vbnet", "wasm", "xml",
+    "yaml"].sort();
+  var EXT = {
+    bash: "sh", c: "c", cpp: "cpp", csharp: "cs", css: "css",
+    diff: "diff", go: "go", graphql: "graphql", java: "java",
+    javascript: "js", json: "json", kotlin: "kt", less: "less",
+    log: "log", lua: "lua", makefile: "mk", markdown: "md", nix: "nix",
+    objectivec: "m", perl: "pl", php: "php", python: "py", r: "r",
+    ruby: "rb", rust: "rs", scss: "scss", shell: "sh", sql: "sql",
+    swift: "swift", toml: "toml", typescript: "ts", vbnet: "vb",
+    wasm: "wat", xml: "xml", yaml: "yaml"
+  };
+  var lib = {
+    LANGS_REST: LANGS_REST,
+    extFor: function (name) {
+      if (typeof name !== "string" || !/^[a-z0-9]{1,12}$/.test(name)) return "txt";
+      return Object.prototype.hasOwnProperty.call(EXT, name) ? EXT[name] : "txt";
+    }
+  };
+  if (typeof module !== "undefined" && module.exports) { module.exports = lib; return; }
   var THEMES = {
     "github-light": { file: "theme-github-light.css", dark: false, bg: "#fff", fg: "#24292e" },
     "github-dark": { file: "theme-github-dark.css", dark: true, bg: "#0d1117", fg: "#c9d1d9" },
@@ -11,13 +36,6 @@
   // Matches the <link> in view.html, so no second stylesheet loads on a
   // first visit unless the reader's system asks for the light one.
   var SHIPPED_THEME = "github-dark";
-  // Keep "plain" first, then sort the bundled languages. An unavailable
-  // language would silently fall back to auto-detection.
-  var LANGS_REST = ["bash", "c", "cpp", "csharp", "css", "diff", "go", "graphql",
-    "java", "javascript", "json", "kotlin", "less", "log", "lua", "makefile",
-    "markdown", "nix", "objectivec", "perl", "php", "python", "r", "ruby", "rust",
-    "scss", "shell", "sql", "swift", "toml", "typescript", "vbnet", "wasm", "xml",
-    "yaml"].sort();
   var LANGS = ["plain"].concat(LANGS_REST);
 
   function storageGet(k) {
@@ -167,7 +185,7 @@
 
   function doDownload() {
     // Download the fetched body; a second /raw request would fail for a burn paste.
-    var ext = lang && /^[a-z0-9]{1,12}$/.test(lang) ? lang : "txt";
+    var ext = lib.extFor(langPick.hidden ? lang : langPick.value);
     var url = URL.createObjectURL(new Blob([raw], { type: "text/plain" }));
     var a = document.createElement("a");
     a.href = url;
