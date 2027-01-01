@@ -265,6 +265,15 @@ fn bannable(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether `net` shares an address with a network in `trusted`. Two CIDR
+/// networks either nest or are disjoint, so one holds the other's first
+/// address exactly when they overlap.
+fn holds_trusted_proxy(trusted: &[ipnet::IpNet], net: ipnet::IpNet) -> bool {
+    trusted
+        .iter()
+        .any(|t| t.contains(&net.network()) || net.contains(&t.network()))
+}
+
 /// Tracks rate-limit refusals per source and, past `autoban_threshold`
 /// refusals inside `autoban_window_secs`, writes a real ban row with
 /// fail2ban-style escalating duration. No-op when autoban is disabled
@@ -338,6 +347,15 @@ pub async fn note_rate_refusal(ctx: &Arc<Ctx>, ip: IpAddr, tier: Admit) {
         );
         return;
     }
+    // Every fallback of client_ip charges the clients behind a proxy to the
+    // proxy itself, and a ban on it takes the site down.
+    if holds_trusted_proxy(&ctx.trusted_proxies, net) {
+        tracing::warn!(
+            "{net} crossed the auto-ban threshold at {strikes} strikes; not banning, \
+             the network holds a trusted proxy"
+        );
+        return;
+    }
 
     let minutes = escalated_minutes(
         ctx.config.autoban_minutes,
@@ -353,7 +371,16 @@ pub async fn note_rate_refusal(ctx: &Arc<Ctx>, ip: IpAddr, tier: Admit) {
     // tier already names the /48, and its strikes are recorded against that
     // /48's own offense row rather than the promoted one.
     // The four-sibling threshold is fixed; make it configurable if needed.
-    if let Some(key48) = source_key48(key_ip).filter(|_| prefix != 48) {
+    // A /48 that holds a trusted proxy is never promoted to; the /64 is
+    // banned instead.
+    let key48 = source_key48(key_ip).filter(|&k| {
+        prefix != 48
+            && !holds_trusted_proxy(
+                &ctx.trusted_proxies,
+                ipnet::IpNet::new(IpAddr::V6(k), 48).unwrap().trunc(),
+            )
+    });
+    if let Some(key48) = key48 {
         let st = ctx.store.clone();
         let own = net.to_string();
         match tokio::task::spawn_blocking(move || st.count_sibling_autobans48(key48, &own, now))

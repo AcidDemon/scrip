@@ -224,6 +224,9 @@ Every proxy you list must write the address its own connection came from,
 either by appending it to `X-Forwarded-For` (nginx
 `$proxy_add_x_forwarded_for`) or by replacing the header with it. A proxy that
 passes a client's header on unchanged lets that client choose its address.
+scrip never bans a listed proxy automatically, so a proxy that sends no usable
+header does not take the site down, but it is still capped like a single
+source.
 
 A loopback entry means that something on the host reached the proxy, and
 scrip cannot tell a second proxy from a relay that writes no header. So a
