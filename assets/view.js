@@ -35,6 +35,15 @@
   }
   var lib = {
     LANGS_REST: LANGS_REST,
+    // Detection runs every bundled grammar over its input, and cpp and csharp
+    // take time in the square of the length on plain words, so read a sample.
+    DETECT_CHARS: 4096,
+    detectSample: function (text) {
+      if (text.length <= lib.DETECT_CHARS) return text;
+      var sample = text.slice(0, lib.DETECT_CHARS);
+      var br = sample.lastIndexOf("\n");
+      return br >= 2048 ? sample.slice(0, br + 1) : sample;
+    },
     extFor: function (name) {
       if (typeof name !== "string" || !/^[a-z0-9]{1,12}$/.test(name)) return "txt";
       return Object.prototype.hasOwnProperty.call(EXT, name) ? EXT[name] : "txt";
@@ -560,8 +569,18 @@
         c.className = "hljs"; // theme colours, no tokenizer pass
         langPick.value = "plain";
       } else {
-        if (lang && hljs.getLanguage(lang)) { c.className = "language-" + lang; }
-        hljs.highlightElement(c);
+        if (lang && hljs.getLanguage(lang)) {
+          c.className = "language-" + lang;
+          hljs.highlightElement(c);
+        } else {
+          var name = hljs.highlightAuto(lib.detectSample(shown)).language;
+          if (name) {
+            c.className = "hljs language-" + name;
+            hljs.highlightElement(c);
+          } else {
+            c.className = "hljs";
+          }
+        }
         var m = /language-(\S+)/.exec(c.className);
         var detected = m ? m[1] : "plain";
         langPick.value = LANGS.indexOf(detected) >= 0 ? detected : "plain";
