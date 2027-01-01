@@ -37,6 +37,10 @@ fn request_timeout() -> Duration {
 }
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+/// A worker runs under the policy sent with its own file, not the page's.
+/// This one lets the highlight worker load scripts from this origin and
+/// nothing else.
+const WORKER_CSP: &str = "default-src 'none'; script-src 'self'";
 const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=()";
 
 const LANDING: &str = include_str!("../assets/index.html");
@@ -56,9 +60,10 @@ pub const ENVELOPE_ALLOWANCE: usize = 4096;
 const JS: &str = "application/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 
-/// Third-party files, served immutable under `/assets/<VENDORED_TAG>/`.
+/// Files served immutable under `/assets/<VENDORED_TAG>/`: highlight.js and
+/// its themes, the nix grammar, and the worker that runs highlight.js.
 #[rustfmt::skip]
-const VENDORED: [(&str, &str, &str); 9] = [
+const VENDORED: [(&str, &str, &str); 10] = [
     ("hl.js", JS, include_str!("../assets/highlight.min.js")),
     ("nix.js", JS, include_str!("../assets/nix.min.js")),
     ("theme-github-light.css", CSS, include_str!("../assets/theme-github-light.css")),
@@ -68,6 +73,7 @@ const VENDORED: [(&str, &str, &str); 9] = [
     ("theme-nord.css", CSS, include_str!("../assets/theme-nord.css")),
     ("theme-catppuccin-latte.css", CSS, include_str!("../assets/theme-catppuccin-latte.css")),
     ("theme-catppuccin-mocha.css", CSS, include_str!("../assets/theme-catppuccin-mocha.css")),
+    ("hlworker.js", JS, include_str!("../assets/hlworker.js")),
 ];
 
 /// Hash of every vendored file. Swapping any of them moves all their URLs,
@@ -535,7 +541,16 @@ async fn asset(Path(file): Path<String>, headers: HeaderMap, _gate: BanGate) -> 
 /// that promised different ones.
 async fn vendored(Path((tag, file)): Path<(String, String)>, _gate: BanGate) -> Response {
     match VENDORED.iter().find(|(name, _, _)| *name == file) {
-        Some((_, mime, body)) if tag == *VENDORED_TAG => asset_response(mime, body),
+        Some((name, mime, body)) if tag == *VENDORED_TAG => {
+            let mut res = asset_response(mime, body);
+            if *name == "hlworker.js" {
+                res.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    header::HeaderValue::from_static(WORKER_CSP),
+                );
+            }
+            res
+        }
         _ => text(StatusCode::NOT_FOUND, "not found\n".into()),
     }
 }

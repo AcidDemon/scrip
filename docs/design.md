@@ -343,6 +343,12 @@ This origin serves anonymous hostile content, so the viewer is built defensively
 
 - `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`
   on every HTML response
+- `Content-Security-Policy: default-src 'none'; script-src 'self'` on the
+  highlight worker, `/assets/<tag>/hlworker.js`, and on no other file. A
+  browser holds a worker to the policy sent with the worker's own file, not
+  to the page's. This one lets the worker load highlight.js and its grammars
+  from this origin and nothing else: no `eval`, no `data:` scripts, no
+  `fetch`
 - `Permissions-Policy: camera=(), microphone=(), geolocation=()` on every HTML
   response, since the viewer uses none of them
 - `Referrer-Policy: no-referrer` on every response: under `encrypt_at_rest` the
