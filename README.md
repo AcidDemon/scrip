@@ -89,7 +89,9 @@ Logs are the exception: `?lang=log` covers journalctl, syslog and the usual
 bracketed-level formats, but it never wins detection on its own, because a log
 grammar matches a little of almost any text.
 `https://paste.example.com/raw/<slug>` serves the exact bytes as `text/plain`,
-which is what you want for `curl` and `wget`.
+which is what you want for `curl` and `wget`. The `X-Scrip-Expires` header
+holds the paste's expiry in Unix seconds, and the read that deletes a burn
+paste also sends `X-Scrip-Burn: 1`.
 
 Click a line number to link to that line, shift-click a second to select a
 range: the URL becomes `#L7-L9` and opens scrolled there. The bar also carries
@@ -100,7 +102,9 @@ soft wrap, line numbers, raw, download, copy, and seven themes. Keys: `y` copy,
   <img alt="the viewer page showing highlighted Rust" src="docs/img/viewer.png" width="820">
 </p>
 
-Pastes expire after 30 days by default.
+Pastes expire after 30 days by default. The viewer's status bar shows how long
+a paste has left, rounded down, as in `expires in 29 d`. When the store is
+full, scrip may delete pastes older than half the retention before they expire.
 
 ## Per-paste options
 

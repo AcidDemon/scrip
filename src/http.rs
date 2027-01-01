@@ -525,8 +525,16 @@ async fn view(State(ctx): State<Arc<Ctx>>, Path(slug): Path<String>, _gate: Read
 }
 
 /// `ended` other than EOF adds `X-Scrip-Incomplete` with the timer that
-/// ended the upload; the viewer shows a notice for it.
-fn raw_response(body: Vec<u8>, ended: EndReason) -> Response {
+/// ended the upload; the viewer shows a notice for it. A GET or POST passes
+/// the row's expiry for `X-Scrip-Expires`, in Unix seconds, and `burned` on
+/// the read that consumed a burn paste adds `X-Scrip-Burn: 1`. HEAD passes
+/// neither.
+fn raw_response(
+    body: Vec<u8>,
+    ended: EndReason,
+    expires_at: Option<i64>,
+    burned: bool,
+) -> Response {
     let mut b = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -535,6 +543,12 @@ fn raw_response(body: Vec<u8>, ended: EndReason) -> Response {
         EndReason::Eof => {}
         EndReason::IdleTimeout => b = b.header("x-scrip-incomplete", "idle"),
         EndReason::TotalDeadline => b = b.header("x-scrip-incomplete", "deadline"),
+    }
+    if let Some(t) = expires_at {
+        b = b.header("x-scrip-expires", t);
+    }
+    if burned {
+        b = b.header("x-scrip-burn", "1");
     }
     b.body(Body::from(body)).unwrap()
 }
@@ -557,7 +571,7 @@ async fn raw(
         let st = ctx.store.clone();
         let id = db_slug(&slug);
         return match tokio::task::spawn_blocking(move || st.burn_status(&id)).await {
-            Ok(Ok(Some(_))) => raw_response(Vec::new(), EndReason::Eof),
+            Ok(Ok(Some(_))) => raw_response(Vec::new(), EndReason::Eof, None, false),
             Ok(Ok(None)) => text(StatusCode::NOT_FOUND, "not found\n".into()),
             _ => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
         };
@@ -569,7 +583,7 @@ async fn raw(
     match tokio::task::spawn_blocking(move || st.claim_burn_stored(&id)).await {
         Ok(Ok(Some(p))) => {
             return match unsealed(&slug, p.body) {
-                Some(plain) => raw_response(plain, p.ended),
+                Some(plain) => raw_response(plain, p.ended, Some(p.expires_at), true),
                 None => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
             }
         }
@@ -580,7 +594,7 @@ async fn raw(
     let id = db_slug(&slug);
     match tokio::task::spawn_blocking(move || st.get_stored(&id)).await {
         Ok(Ok(Some(p))) => match unsealed(&slug, p.body) {
-            Some(plain) => raw_response(plain, p.ended),
+            Some(plain) => raw_response(plain, p.ended, Some(p.expires_at), false),
             None => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
         },
         Ok(Ok(None)) => text(StatusCode::NOT_FOUND, "not found\n".into()),
@@ -790,7 +804,9 @@ async fn create(
     )
     .await
     {
-        StoreOutcome::Stored { slug, delete_token } => Response::builder()
+        StoreOutcome::Stored {
+            slug, delete_token, ..
+        } => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
             .header("x-delete-token", delete_token)

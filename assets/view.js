@@ -16,6 +16,12 @@
     swift: "swift", toml: "toml", typescript: "ts", vbnet: "vb",
     wasm: "wat", xml: "xml", yaml: "yaml"
   };
+  // A time in whole seconds, or the digits of a header. Anything else is
+  // NaN, a missing header included, never 0.
+  function seconds(t) {
+    if (typeof t === "string" && /^[0-9]{1,15}$/.test(t)) t = Number(t);
+    return Number.isSafeInteger(t) ? t : NaN;
+  }
   var lib = {
     LANGS_REST: LANGS_REST,
     extFor: function (name) {
@@ -38,6 +44,24 @@
       if (Object.prototype.hasOwnProperty.call(known, status)) return known[status];
       if (status >= 500) return "the server reported an error (" + status + ").";
       return "could not load the paste (status " + status + ").";
+    },
+    // The expiry for the status bar, from two Unix times in seconds. It
+    // rounds down, so it never shows more time than is left. "" when a
+    // time is missing or not a number, so the caller leaves the part out.
+    expiresIn: function (expiresAt, now) {
+      var left = seconds(expiresAt) - seconds(now);
+      if (isNaN(left)) return "";
+      if (left <= 0) return "expired";
+      if (left < 60) return "expires in under a minute";
+      if (left < 2 * 3600) return "expires in " + Math.floor(left / 60) + " min";
+      if (left < 48 * 3600) return "expires in " + Math.floor(left / 3600) + " h";
+      return "expires in " + Math.floor(left / 86400) + " d";
+    },
+    // Now in Unix seconds from a response's Date header, so a wrong clock
+    // on the reader's machine does not matter; from localMs without one.
+    serverNow: function (dateHeader, localMs) {
+      var ms = typeof dateHeader === "string" ? Date.parse(dateHeader) : NaN;
+      return Math.floor((isNaN(ms) ? localMs : ms) / 1000);
     }
   };
   if (typeof module !== "undefined" && module.exports) { module.exports = lib; return; }
@@ -131,7 +155,7 @@
   var copyBtn = document.getElementById("copy");
   var langPick = document.getElementById("langpick");
   var raw = "";
-  var highlighted = false;
+  var expiry = "";
 
   document.getElementById("rawlink").href = "/raw/" + slug;
 
@@ -380,16 +404,17 @@
     c.textContent = raw;
     // Clear highlight.js's marker so it can highlight again after a language change.
     delete c.dataset.highlighted;
-    highlighted = false;
     // Trailing newline trimmed first, or the count is one ahead of the rows
     // wrapLines renders.
     var lines = raw.replace(/\n$/, "").split("\n");
     var parts = [humanBytes(new Blob([raw]).size), lines.length + " lines"];
+    if (expiry) parts.push(expiry);
     if (lines.length > MAX_NUMBERED_LINES) {
       c.className = "hljs";
       parts.push("highlighting and line numbers off, over " + MAX_NUMBERED_LINES + " lines");
       linesBtn.hidden = true;
       langPick.hidden = true;
+      applyWrap();
       facts.textContent = parts.join(" · ");
       return;
     }
@@ -410,7 +435,6 @@
         langPick.value = LANGS.indexOf(detected) >= 0 ? detected : "plain";
       }
       wrapLines();
-      highlighted = true;
     }
     applyLines();
     applyWrap();
@@ -426,13 +450,19 @@
     else if (e.key === "r") { window.open("/raw/" + slug, "_blank", "noopener"); }
     else if (e.key === "d") { doDownload(); }
     else if (e.key === "w") { wrapBtn.click(); }
-    else if (e.key === "l") { linesBtn.click(); }
+    else if (e.key === "l" && !linesBtn.hidden) { linesBtn.click(); }
     else { return; }
     e.preventDefault();
   });
 
   fetch("/raw/" + slug)
-    .then(function (r) { if (!r.ok) throw new Error(r.status); showIncomplete(r.headers.get("X-Scrip-Incomplete")); return r.text(); })
+    .then(function (r) {
+      if (!r.ok) throw new Error(r.status);
+      showIncomplete(r.headers.get("X-Scrip-Incomplete"));
+      expiry = lib.expiresIn(r.headers.get("X-Scrip-Expires"),
+        lib.serverNow(r.headers.get("Date"), Date.now()));
+      return r.text();
+    })
     .then(function (t) {
       raw = t;
       render();
