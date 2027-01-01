@@ -230,8 +230,9 @@ impl Config {
         }
         if self.tcp_delete_hint && !base_url_is_shell_safe(&self.base_url) {
             return Err(
-                "tcp_delete_hint requires base_url to hold only URL-safe characters \
-                 (letters, digits, '.', '-', '_', '~' and '/')"
+                "tcp_delete_hint requires base_url to be shell-safe: the host takes \
+                 letters, digits, '.' and '-', the optional port takes digits, and \
+                 the path takes letters, digits, '.', '-', '_', '~' and '/'"
                     .into(),
             );
         }
@@ -309,11 +310,29 @@ mod tests {
             ..Config::default()
         };
         assert!(c.validate().is_ok());
+        for good in [
+            "https://paste.example",
+            "https://paste.example:8443/p/a_b~c.d-e",
+        ] {
+            let c = Config {
+                tcp_delete_hint: true,
+                base_url: good.into(),
+                ..Config::default()
+            };
+            assert!(c.validate().is_ok(), "{good}");
+        }
         for bad in [
             "https://paste.example/a b",
             "https://paste.example/a'b",
             "https://paste.example/a$b",
             "https://paste.example/a`b",
+            "https://paste.example'x",
+            "https://paste example",
+            "https://pa$te.example",
+            "https://paste.example:8'0",
+            "https://paste.example:80'",
+            "https://paste.example:",
+            "https://paste.example?x",
         ] {
             let c = Config {
                 tcp_delete_hint: true,
