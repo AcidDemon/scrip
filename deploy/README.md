@@ -141,11 +141,15 @@ before copying the whole volume; do not copy a live database file alone.
 Host networking preserves the existing loopback proxy setup but removes
 network isolation. A proxy in the same network namespace, such as a Podman
 pod, can also connect over loopback. A separate proxy on a bridge network
-is not trusted: scrip ignores its `X-Forwarded-For`, so readers share the
-proxy's limits and bans. Plain port publishing also requires
-`listen_http = ["0.0.0.0:8080"]`; verify that the chosen TCP forwarding mode
-preserves client source IPs. Do not expose a bridged proxy deployment without
-addressing this trust boundary.
+connects from its bridge address, which is not trusted by default: scrip
+ignores its `X-Forwarded-For`, so readers share the proxy's limits and bans.
+Give the proxy a fixed address on that network and add it to the default list,
+for example `trusted_proxies = ["127.0.0.0/8", "::1/128", "10.89.0.2/32"]`.
+List that one address rather than the whole bridge subnet, because any
+container in a listed network can name its own client address. Plain port
+publishing also requires `listen_http = ["0.0.0.0:8080"]`; verify that the
+chosen TCP forwarding mode preserves client source IPs. Do not expose a
+bridged proxy deployment until the proxy's address is in `trusted_proxies`.
 
 TLS and nftables stay outside the application container. Application bans
 and rate limits still work without nftables; no `NET_ADMIN` capability is
@@ -208,6 +212,12 @@ too few sources for your site, lower
 
 Run scrip on loopback behind a reverse proxy (nginx, Caddy, etc.) that handles TLS.
 Append `X-Forwarded-For` to requests so scrip sees client IPs for rate limiting.
+scrip believes that header only from the networks in `trusted_proxies`, by
+default `["127.0.0.0/8", "::1/128"]`. With more than one proxy of yours in a
+row, list the address of each: scrip walks the header from the right, passes
+over every listed hop, and takes the first address it does not trust as the
+client. List only proxies you run. Anyone inside a listed network can put any
+client address they like in the header.
 
 ## Logging
 

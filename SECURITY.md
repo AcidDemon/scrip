@@ -34,11 +34,18 @@ These documented behaviors are out of scope:
   the key
 - anything reachable only with shell access to the host or read access to the
   database file
-- `X-Forwarded-For` being trusted from loopback: that is the documented
-  contract with a local proxy, and it is what the deployment docs require
+- `X-Forwarded-For` being believed from the networks in `trusted_proxies`
+  (loopback by default): scrip reads it from the right, passes over entries
+  inside those networks and takes the first one outside them, so a host in a
+  listed network can name any client address. That is the documented contract
+  with the operator's own proxies. A /0 is refused at startup. A report that a
+  trusted network chosen by the operator can spoof addresses is out of scope;
+  a way to make scrip believe an address written by a host outside those
+  networks is in scope.
 
 ## Deployment
 
 `deploy/` carries a hardened systemd unit, an nftables ruleset, and the
-operational notes. Running scrip without a reverse proxy in front, or with a
-non-local one, breaks the assumption every per-source control rests on.
+operational notes. Running scrip without a reverse proxy in front, or with one
+whose address is not in `trusted_proxies`, breaks the assumption every
+per-source control rests on.

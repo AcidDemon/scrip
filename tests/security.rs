@@ -120,6 +120,73 @@ async fn banned_client_cannot_bypass_via_extra_leading_xff_line() {
     assert_eq!(st, 403, "last XFF line (the banned IP) must win");
 }
 
+// The test peer is always 127.0.0.1. These set trusted_proxies so that it is
+// either a named proxy of ours or a peer we do not trust; a peer off loopback
+// cannot be had without listening outside 127.0.0.1.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trusted_proxy_chain_keeps_forwarded_clients_apart() {
+    // 127.0.0.1 stands for the proxy's bridge address, 10.88.0.0/16 for a
+    // second proxy of ours in front of it.
+    let trust = |c: &mut Config| {
+        c.trusted_proxies = vec!["127.0.0.1/32".into(), "10.88.0.0/16".into()];
+        c.rate_burst = 1.0;
+        c.rate_per_minute = 0.6;
+    };
+    let sv = serve(trust).await;
+    let a = "X-Forwarded-For: 203.0.113.5, 10.88.0.2\r\n";
+    let b = "X-Forwarded-For: 203.0.113.6, 10.88.0.2\r\n";
+    assert_eq!(post(sv.port, b"a", a).0, 200);
+    assert_eq!(post(sv.port, b"a", a).0, 429, "same client, same bucket");
+    assert_eq!(post(sv.port, b"b", b).0, 200, "other client, own bucket");
+    // a client-supplied entry left of the real one does not buy a new bucket
+    let forged = "X-Forwarded-For: 198.51.100.1, 203.0.113.5, 10.88.0.2\r\n";
+    assert_eq!(post(sv.port, b"a", forged).0, 429);
+
+    let sv = serve(trust).await;
+    sv.ctx
+        .bans
+        .replace(vec![("203.0.113.5/32".parse().unwrap(), None)]);
+    assert_eq!(post(sv.port, b"a", a).0, 403, "banned client");
+    assert_eq!(
+        post(sv.port, b"b", b).0,
+        200,
+        "the ban does not hit the other"
+    );
+    assert_eq!(get(sv.port, "/healthz").0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwarded_for_from_an_untrusted_peer_changes_nothing() {
+    for list in [vec!["10.88.0.0/16".to_string()], vec![]] {
+        let limited = |c: &mut Config| {
+            c.trusted_proxies = list.clone();
+            c.rate_burst = 1.0;
+            c.rate_per_minute = 0.6;
+        };
+        let sv = serve(limited).await;
+        let (st, _, _) = post(sv.port, b"a", "X-Forwarded-For: 203.0.113.5\r\n");
+        assert_eq!(st, 200, "{list:?}");
+        // a different name in the header is still the same peer
+        let (st, _, _) = post(sv.port, b"b", "X-Forwarded-For: 203.0.113.6\r\n");
+        assert_eq!(st, 429, "{list:?}");
+
+        let sv = serve(|c| c.trusted_proxies = list.clone()).await;
+        sv.ctx
+            .bans
+            .replace(vec![("203.0.113.0/24".parse().unwrap(), None)]);
+        // naming a banned address does not get the peer banned ...
+        let (st, _, _) = post(sv.port, b"x", "X-Forwarded-For: 203.0.113.9\r\n");
+        assert_eq!(st, 200, "{list:?}");
+        // ... and naming another does not lift a ban on the peer
+        sv.ctx
+            .bans
+            .replace(vec![("127.0.0.1/32".parse().unwrap(), None)]);
+        let (st, _, _) = post(sv.port, b"x", "X-Forwarded-For: 198.51.100.9\r\n");
+        assert_eq!(st, 403, "{list:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn view_page_of_missing_paste_carries_no_reflection() {
     let sv = serve(|_| {}).await;

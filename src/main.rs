@@ -425,9 +425,17 @@ async fn run(args: RunArgs) -> Result<(), String> {
     for addr in &config.listen_http {
         if !addr.ip().is_loopback() {
             tracing::warn!(
-                "X-Forwarded-For is trusted from loopback only; fronting proxy required"
+                "HTTP listener {addr} is not on loopback: X-Forwarded-For is believed only \
+                 from the networks in trusted_proxies, so put a proxy you run in front and \
+                 list its address there"
             );
         }
+    }
+    for net in config.wide_trusted_proxies() {
+        tracing::warn!(
+            "trusted_proxies holds {net}, wider than /8 for IPv4 or /32 for IPv6: any \
+             host in it can name its own client address; list only the proxies you run"
+        );
     }
 
     let store = Store::open(&config.db_path)

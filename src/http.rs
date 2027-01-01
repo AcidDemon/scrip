@@ -9,6 +9,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
+use ipnet::IpNet;
 
 use crate::config::LogPastes;
 use crate::intake::{
@@ -207,8 +208,8 @@ async fn request_deadline(req: axum::extract::Request, next: Next) -> Response {
 /// layer so the permit spans the whole request, including the body read.
 ///
 /// Enforces the shared per-source cap so slow HTTP requests from one source
-/// cannot exhaust the pool for TCP uploads. Uses `client_ip` to distinguish
-/// clients behind the loopback proxy. A source that still resolves to loopback
+/// cannot exhaust the pool for TCP uploads. Uses `client_ip` to tell apart
+/// clients behind a trusted proxy. A source that still resolves to loopback
 /// is exempt; otherwise a missing X-Forwarded-For would cap the entire site
 /// at one source's allowance.
 async fn conn_permit(
@@ -223,7 +224,7 @@ async fn conn_permit(
     let _source = match req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| client_ip(ci.0.ip(), req.headers()))
+        .map(|ci| client_ip(ci.0.ip(), req.headers(), &ctx.trusted_proxies))
     {
         Some(ip) if !ip.is_loopback() => match crate::intake::try_source(&ctx, ip) {
             Some(guard) => Some(guard),
@@ -352,27 +353,49 @@ fn unsealed(slug: &str, body: Vec<u8>) -> Option<Vec<u8>> {
     plain
 }
 
-/// Trust X-Forwarded-For only from our own loopback proxy; the LAST header
-/// line is the one our proxy appended (HAProxy/Traefik append a new line
-/// rather than editing the client-supplied one), and within that line the
-/// last comma-separated entry is the appended hop. `.get()` would read only
-/// the first line, letting an attacker's own first line win. Everyone else
-/// is who they say they are. Both the parsed value and the peer fallback are
-/// canonicalized: an IPv4-mapped ::ffff:a.b.c.d must come out as its v4
-/// address so v4 CIDR bans match it and it keys as itself, not as ::/64.
-pub fn client_ip(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+/// How many X-Forwarded-For entries `client_ip` walks before it gives up.
+const MAX_FORWARDED_HOPS: usize = 32;
+
+/// Who sent the request. X-Forwarded-For is read only when the peer is in a
+/// `trusted` network, and then from the right: the last header line first
+/// (HAProxy/Traefik append a new line rather than editing the client's) and
+/// the last entry of a line first. Each trusted entry is a proxy of ours and
+/// is passed over; the first entry that is not trusted is the client. Every
+/// entry to its left was written by someone we do not trust, so it is never
+/// read. An entry that does not parse, a walk longer than
+/// `MAX_FORWARDED_HOPS`, or a chain of nothing but trusted hops gives the
+/// peer, never a partly read value.
+///
+/// Peer and entries are canonicalized: an IPv4-mapped ::ffff:a.b.c.d must
+/// come out as its v4 address so v4 networks and bans match it and it keys
+/// as itself, not as ::/64. `trusted` must hold mapped networks in their v4
+/// form too, as `Config::trusted_nets` returns them.
+pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> IpAddr {
+    let is_trusted = |ip: &IpAddr| trusted.iter().any(|n| n.contains(ip));
     let peer = peer.to_canonical();
-    if !peer.is_loopback() {
+    if !is_trusted(&peer) {
         return peer;
     }
-    headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .next_back()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit(',').next())
-        .and_then(|v| v.trim().parse::<IpAddr>().ok())
-        .map_or(peer, |ip| ip.to_canonical())
+    let mut walked = 0;
+    for line in headers.get_all("x-forwarded-for").iter().rev() {
+        let Ok(line) = line.to_str() else {
+            return peer;
+        };
+        for entry in line.rsplit(',') {
+            walked += 1;
+            if walked > MAX_FORWARDED_HOPS {
+                return peer;
+            }
+            let Ok(ip) = entry.trim().parse::<IpAddr>() else {
+                return peer;
+            };
+            let ip = ip.to_canonical();
+            if !is_trusted(&ip) {
+                return ip;
+            }
+        }
+    }
+    peer
 }
 
 /// Bytes as KiB or MiB, whichever reads better at this size.
@@ -580,21 +603,21 @@ struct ReadGate;
 /// Ban policy for `/assets/*`; asset fetches do not spend read tokens.
 struct BanGate;
 
-/// Who the request is from, once the loopback-only X-Forwarded-For rule has
-/// been applied. None means the ConnectInfo extension is missing, which is a
-/// bug in `serve()`, not something a client can cause.
-fn caller_ip(parts: &axum::http::request::Parts) -> Option<IpAddr> {
+/// Who the request is from, once `client_ip` has read X-Forwarded-For with
+/// the trusted proxy list. None means the ConnectInfo extension is missing,
+/// which is a bug in `serve()`, not something a client can cause.
+fn caller_ip(parts: &axum::http::request::Parts, ctx: &Ctx) -> Option<IpAddr> {
     parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| client_ip(ci.0.ip(), &parts.headers))
+        .map(|ci| client_ip(ci.0.ip(), &parts.headers, &ctx.trusted_proxies))
 }
 
 /// Ban check alone, for the static assets: a banned source must not keep
 /// pulling them, but an asset fetch must not spend a rate token (see
 /// `asset`). `Some` is the rejection to send; `None` means carry on.
 fn run_ban_gate(parts: &axum::http::request::Parts, ctx: &Arc<Ctx>) -> Option<Response> {
-    let Some(ip) = caller_ip(parts) else {
+    let Some(ip) = caller_ip(parts, ctx) else {
         return Some(text(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal error\n".into(),
@@ -617,7 +640,7 @@ async fn run_gate(
     if let Some(rejection) = run_ban_gate(parts, ctx) {
         return Some(rejection);
     }
-    let Some(ip) = caller_ip(parts) else {
+    let Some(ip) = caller_ip(parts, ctx) else {
         return Some(text(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal error\n".into(),
@@ -708,7 +731,7 @@ async fn create(
     body: Bytes,
 ) -> Response {
     // Ban + rate already ran in PolicyGate, before the body was collected.
-    let ip = client_ip(peer.ip(), &headers);
+    let ip = client_ip(peer.ip(), &headers, &ctx.trusted_proxies);
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .map(|v| v.as_bytes())
@@ -886,8 +909,30 @@ mod tests {
         assert_eq!(base_host("http://[::1]"), "[::1]");
     }
 
+    fn nets(v: &[&str]) -> Vec<IpNet> {
+        v.iter().map(|s| s.parse().unwrap()).collect()
+    }
+
+    fn default_nets() -> Vec<IpNet> {
+        crate::config::Config::default().trusted_nets().unwrap()
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// One X-Forwarded-For line per element, in order.
+    fn xff(lines: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for l in lines {
+            h.append("x-forwarded-for", l.parse().unwrap());
+        }
+        h
+    }
+
     #[test]
     fn forwarded_for_only_from_loopback() {
+        let d = default_nets();
         let hm = |v: &str| {
             let mut h = HeaderMap::new();
             h.insert("x-forwarded-for", v.parse().unwrap());
@@ -897,44 +942,319 @@ mod tests {
         let ext: IpAddr = "198.51.100.7".parse().unwrap();
         // loopback peer: last XFF entry wins
         assert_eq!(
-            client_ip(lo, &hm("203.0.113.5")),
+            client_ip(lo, &hm("203.0.113.5"), &d),
             "203.0.113.5".parse::<IpAddr>().unwrap()
         );
         assert_eq!(
-            client_ip(lo, &hm("10.0.0.1, 203.0.113.5")),
+            client_ip(lo, &hm("10.0.0.1, 203.0.113.5"), &d),
             "203.0.113.5".parse::<IpAddr>().unwrap()
         );
         // non-loopback peer: header ignored entirely
-        assert_eq!(client_ip(ext, &hm("203.0.113.5")), ext);
+        assert_eq!(client_ip(ext, &hm("203.0.113.5"), &d), ext);
         // garbage header: fall back to peer
-        assert_eq!(client_ip(lo, &hm("not-an-ip")), lo);
-        assert_eq!(client_ip(lo, &HeaderMap::new()), lo);
+        assert_eq!(client_ip(lo, &hm("not-an-ip"), &d), lo);
+        assert_eq!(client_ip(lo, &HeaderMap::new(), &d), lo);
         // multiple XFF lines: the last is the proxy's, not the attacker's first
         let mut multi = HeaderMap::new();
         multi.append("x-forwarded-for", "203.0.113.5".parse().unwrap());
         multi.append("x-forwarded-for", "198.51.100.7".parse().unwrap());
         assert_eq!(
-            client_ip(lo, &multi),
+            client_ip(lo, &multi, &d),
             "198.51.100.7".parse::<IpAddr>().unwrap()
         );
     }
 
     #[test]
+    fn forwarded_for_default_list_walks_past_a_loopback_entry() {
+        // The one case where the default list differs from believing the
+        // last entry: a loopback entry is a proxy of ours, not the client.
+        let d = default_nets();
+        let lo = ip("127.0.0.1");
+        assert_eq!(
+            client_ip(lo, &xff(&["203.0.113.5, 127.0.0.1"]), &d),
+            ip("203.0.113.5")
+        );
+        assert_eq!(
+            client_ip(ip("::1"), &xff(&["2001:db8::5, ::1"]), &d),
+            ip("2001:db8::5")
+        );
+    }
+
+    #[test]
+    fn forwarded_for_ignored_from_an_untrusted_peer() {
+        let t = nets(&["10.88.0.0/16"]);
+        for peer in [
+            "127.0.0.1",
+            "198.51.100.7",
+            "10.89.0.1",
+            "::1",
+            "2001:db8::1",
+        ] {
+            let peer = ip(peer);
+            for h in [
+                xff(&["203.0.113.5"]),
+                xff(&["10.88.0.2"]),
+                xff(&["203.0.113.5, 10.88.0.2", "192.0.2.1"]),
+                xff(&["garbage"]),
+                HeaderMap::new(),
+            ] {
+                assert_eq!(client_ip(peer, &h, &t), peer, "{peer} {h:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn forwarded_for_one_trusted_proxy_believes_only_its_own_entry() {
+        let t = nets(&["10.88.0.0/16"]);
+        let proxy = ip("10.88.0.2");
+        assert_eq!(
+            client_ip(proxy, &xff(&["203.0.113.5"]), &t),
+            ip("203.0.113.5")
+        );
+        // a client-supplied first entry does not win
+        assert_eq!(
+            client_ip(proxy, &xff(&["192.0.2.66, 203.0.113.5"]), &t),
+            ip("203.0.113.5")
+        );
+        // nor does a client-supplied first line
+        assert_eq!(
+            client_ip(proxy, &xff(&["192.0.2.66", "203.0.113.5"]), &t),
+            ip("203.0.113.5")
+        );
+        // a forged entry that looks like one of our proxies, left of the
+        // client, is never reached
+        assert_eq!(
+            client_ip(proxy, &xff(&["10.88.0.9, 203.0.113.5"]), &t),
+            ip("203.0.113.5")
+        );
+    }
+
+    #[test]
+    fn forwarded_for_two_trusted_proxies_give_the_entry_before_both() {
+        // a CDN range of our own in front of a local proxy on a bridge
+        let t = nets(&["10.88.0.0/16", "192.0.2.0/24", "2001:db8:cd::/48"]);
+        let proxy = ip("10.88.0.2");
+        assert_eq!(
+            client_ip(proxy, &xff(&["198.51.100.1, 203.0.113.5, 192.0.2.10"]), &t),
+            ip("203.0.113.5")
+        );
+        // the same chain split over lines
+        assert_eq!(
+            client_ip(
+                proxy,
+                &xff(&["198.51.100.1, 203.0.113.5", "192.0.2.10"]),
+                &t
+            ),
+            ip("203.0.113.5")
+        );
+        assert_eq!(
+            client_ip(proxy, &xff(&["2001:db8:1::5, 2001:db8:cd::1"]), &t),
+            ip("2001:db8:1::5")
+        );
+    }
+
+    #[test]
+    fn forwarded_for_without_an_untrusted_entry_gives_the_peer() {
+        let t = nets(&["10.88.0.0/16", "192.0.2.0/24"]);
+        let proxy = ip("10.88.0.2");
+        for h in [
+            xff(&["192.0.2.10, 10.88.0.3"]),
+            xff(&["192.0.2.10", "10.88.0.3"]),
+            xff(&[""]),
+            xff(&[" , ,, "]),
+            xff(&[",", " "]),
+            HeaderMap::new(),
+        ] {
+            assert_eq!(client_ip(proxy, &h, &t), proxy, "{h:?}");
+        }
+    }
+
+    #[test]
+    fn forwarded_for_unparsable_entry_the_walk_reaches_gives_the_peer() {
+        let t = nets(&["10.88.0.0/16", "192.0.2.0/24"]);
+        let proxy = ip("10.88.0.2");
+        for h in [
+            xff(&["nope"]),
+            xff(&["203.0.113.5, nope"]),
+            xff(&["203.0.113.5, nope, 192.0.2.10"]),
+            xff(&["203.0.113.5, , 192.0.2.10"]),
+            xff(&["203.0.113.5", "192.0.2.10, nope"]),
+            xff(&["203.0.113.5", "nope", "192.0.2.10"]),
+            xff(&["203.0.113.5:4711"]),
+            xff(&["[2001:db8::5]"]),
+            xff(&["fe80::1%eth0"]),
+        ] {
+            assert_eq!(client_ip(proxy, &h, &t), proxy, "{h:?}");
+        }
+        // a line that is not visible ASCII counts as an entry that does not parse
+        let mut h = HeaderMap::new();
+        use axum::http::HeaderValue;
+        h.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"203.0.113.5").unwrap(),
+        );
+        h.append("x-forwarded-for", HeaderValue::from_bytes(b"\xff").unwrap());
+        assert_eq!(client_ip(proxy, &h, &t), proxy);
+        // one the walk never reaches does not matter
+        assert_eq!(
+            client_ip(proxy, &xff(&["nope", "nope, 203.0.113.5, 192.0.2.10"]), &t),
+            ip("203.0.113.5")
+        );
+    }
+
+    #[test]
+    fn forwarded_for_walk_stops_after_32_entries() {
+        let t = nets(&["10.88.0.0/16"]);
+        let proxy = ip("10.88.0.2");
+        let chain = |hops: usize| {
+            let mut v = vec!["203.0.113.5".to_string()];
+            v.extend((0..hops).map(|i| format!("10.88.1.{i}")));
+            v.join(", ")
+        };
+        // client as the 32nd entry from the right: still reached
+        assert_eq!(client_ip(proxy, &xff(&[&chain(31)]), &t), ip("203.0.113.5"));
+        // client as the 33rd: the walk gives up
+        assert_eq!(client_ip(proxy, &xff(&[&chain(32)]), &t), proxy);
+        // also when the 33 entries are spread over lines
+        let lines: Vec<String> = chain(32).split(", ").map(str::to_string).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(client_ip(proxy, &xff(&lines), &t), proxy);
+    }
+
+    #[test]
+    fn forwarded_for_mapped_entries_and_peers_match_v4_networks() {
+        let c = crate::config::Config {
+            trusted_proxies: vec!["10.88.0.0/16".into(), "::ffff:192.0.2.0/120".into()],
+            ..Default::default()
+        };
+        let t = c.trusted_nets().unwrap();
+        // mapped peer in a v4 network is believed
+        assert_eq!(
+            client_ip(ip("::ffff:10.88.0.2"), &xff(&["203.0.113.5"]), &t),
+            ip("203.0.113.5")
+        );
+        // a mapped trusted entry is walked past; a mapped client comes out v4
+        assert_eq!(
+            client_ip(
+                ip("10.88.0.2"),
+                &xff(&["::ffff:203.0.113.5, ::ffff:192.0.2.7"]),
+                &t
+            ),
+            ip("203.0.113.5")
+        );
+        // a plain v4 peer matches the net written in mapped form
+        assert_eq!(
+            client_ip(ip("192.0.2.9"), &xff(&["198.51.100.4"]), &t),
+            ip("198.51.100.4")
+        );
+        // a mapped peer outside every network is itself, in v4 form
+        assert_eq!(
+            client_ip(ip("::ffff:198.51.100.7"), &xff(&["203.0.113.5"]), &t),
+            ip("198.51.100.7")
+        );
+    }
+
+    #[test]
+    fn forwarded_for_empty_trust_list_always_gives_the_peer() {
+        for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "10.88.0.2"] {
+            let h = xff(&["203.0.113.5"]);
+            assert_eq!(client_ip(ip(peer), &h, &[]), ip(peer).to_canonical());
+        }
+    }
+
+    #[test]
     fn mapped_v4_is_canonicalized_and_matches_v4_bans() {
+        let d = default_nets();
         let lo: IpAddr = "127.0.0.1".parse().unwrap();
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-for", "::ffff:1.2.3.9".parse().unwrap());
         // proxy-forwarded mapped v4 canonicalizes to the plain v4 address
-        assert_eq!(client_ip(lo, &h), "1.2.3.9".parse::<IpAddr>().unwrap());
+        assert_eq!(client_ip(lo, &h, &d), "1.2.3.9".parse::<IpAddr>().unwrap());
         // so a v4 CIDR ban matches it through the client_ip path
         let bans = crate::policy::BanList::new();
         bans.insert("1.2.3.0/24".parse().unwrap(), None);
-        assert!(bans.is_banned(client_ip(lo, &h), 0));
+        assert!(bans.is_banned(client_ip(lo, &h, &d), 0));
         // the peer fallback canonicalizes too
         let mapped_peer: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
         assert_eq!(
-            client_ip(mapped_peer, &HeaderMap::new()),
+            client_ip(mapped_peer, &HeaderMap::new(), &d),
             "198.51.100.7".parse::<IpAddr>().unwrap()
         );
+    }
+
+    mod forwarded_for_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        const ADDRS: &[&str] = &[
+            "127.0.0.1",
+            "127.9.9.9",
+            "::1",
+            "::ffff:127.0.0.1",
+            "10.88.0.2",
+            "10.88.7.7",
+            "::ffff:10.88.0.3",
+            "192.0.2.10",
+            "203.0.113.5",
+            "203.0.113.6",
+            "::ffff:203.0.113.5",
+            "198.51.100.7",
+            "2001:db8::1",
+            "2001:db8:cd::1",
+        ];
+        const JUNK: &[&str] = &["", " ", "x", "1.2.3.4:80", "[::1]", "unknown"];
+        const NETS: &[&str] = &[
+            "127.0.0.0/8",
+            "::1/128",
+            "10.88.0.0/16",
+            "192.0.2.0/24",
+            "203.0.113.5/32",
+            "2001:db8:cd::/48",
+        ];
+
+        fn entry() -> impl Strategy<Value = String> {
+            prop_oneof![
+                8 => proptest::sample::select(ADDRS).prop_map(str::to_string),
+                1 => proptest::sample::select(JUNK).prop_map(str::to_string),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn answer_is_the_peer_or_the_first_untrusted_entry(
+                peer in proptest::sample::select(ADDRS),
+                trusted in proptest::sample::subsequence(NETS, 0..=NETS.len()),
+                lines in prop::collection::vec(
+                    prop::collection::vec(entry(), 1..12), 0..5),
+                sep in proptest::sample::select(&[",", ", ", " ,  "][..]),
+            ) {
+                let t = nets(&trusted);
+                let peer = ip(peer).to_canonical();
+                let joined: Vec<String> = lines.iter().map(|l| l.join(sep)).collect();
+                let joined: Vec<&str> = joined.iter().map(String::as_str).collect();
+                let got = client_ip(peer, &xff(&joined), &t);
+                let is_trusted = |a: &IpAddr| t.iter().any(|n| n.contains(a));
+
+                if got == peer {
+                    return Ok(());
+                }
+                // not the peer: then an entry of the header, outside every
+                // trusted network, with nothing but trusted hops to its right,
+                // within the first 32 entries of the walk
+                prop_assert!(is_trusted(&peer));
+                prop_assert!(!is_trusted(&got), "{got} is trusted");
+                let walk: Vec<&String> = lines.iter().rev().flat_map(|l| l.iter().rev()).collect();
+                let pos = walk
+                    .iter()
+                    .position(|e| e.trim().parse::<IpAddr>().map(|a| a.to_canonical()) == Ok(got));
+                prop_assert!(pos.is_some(), "{got} is not in the header");
+                let pos = pos.unwrap();
+                prop_assert!(pos < 32);
+                for e in &walk[..pos] {
+                    let a = e.trim().parse::<IpAddr>();
+                    prop_assert!(a.is_ok_and(|a| is_trusted(&a.to_canonical())), "{e} right of {got}");
+                }
+            }
+        }
     }
 }

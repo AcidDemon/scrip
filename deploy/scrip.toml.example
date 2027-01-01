@@ -5,6 +5,10 @@
 base_url = "https://paste.example.com"
 db_path = "/var/lib/scrip/scrip.db"
 
+# List only proxies you run here, never a whole provider range you do not
+# control: anyone inside a listed network can name any client address.
+#trusted_proxies = ["127.0.0.0/8", "::1/128"]
+
 # Changing these means mirroring the ports into scrip.service's SocketBindAllow
 # lines. A mismatch is a bind failure, and Restart=on-failure with
 # StartLimitIntervalSec=0 turns that into an endless crash loop.
