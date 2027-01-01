@@ -1368,6 +1368,51 @@ async fn vendored_assets_stay_immutable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_highlight_worker_is_served_under_the_tag_with_its_own_policy() {
+    let sv = serve(|_| {}).await;
+    let (st, h, body) = get(sv.port, &vendored("hlworker.js"));
+    assert_eq!(st, 200);
+    assert_eq!(body, include_bytes!("../assets/hlworker.js"));
+    assert_eq!(h["content-type"], "application/javascript; charset=utf-8");
+    assert_eq!(h["cache-control"], "public, max-age=31536000, immutable");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    // A worker runs under the policy of its own file, not the page's.
+    assert_eq!(
+        h.get("content-security-policy").map(String::as_str),
+        Some("default-src 'none'; script-src 'self'")
+    );
+    // Only the worker: the scripts it loads keep their plain headers.
+    let (st, h, _) = get(sv.port, &vendored("hl.js"));
+    assert_eq!(st, 200);
+    assert_eq!(h.get("content-security-policy"), None);
+    for path in [
+        "/assets/0000000000000000/hlworker.js",
+        "/assets/hlworker.js",
+    ] {
+        let (st, h, _) = get(sv.port, path);
+        assert_eq!(st, 404, "{path}");
+        assert_eq!(h.get("content-security-policy"), None, "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_banned_client_cannot_load_the_highlight_worker() {
+    let sv = serve(|_| {}).await;
+    sv.ctx
+        .bans
+        .replace(vec![("203.0.113.0/24".parse().unwrap(), None)]);
+    let path = vendored("hlworker.js");
+    let (st, _, _) = request(
+        sv.port,
+        &format!("GET {path} HTTP/1.0\r\nHost: t.local\r\nX-Forwarded-For: 203.0.113.9\r\n\r\n"),
+        b"",
+    );
+    assert_eq!(st, 403);
+    let (st, _, _) = get(sv.port, &path);
+    assert_eq!(st, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_log_grammar_is_served_and_loaded() {
     let sv = serve(|_| {}).await;
     let (st, _, body) = get(sv.port, "/assets/log.js");
