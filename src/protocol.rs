@@ -3,17 +3,40 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::{timeout_at, Instant};
 
+/// Why a read stopped. A netcat that never closes its write side also ends
+/// on the idle timeout, so a timeout means the paste may be incomplete, not
+/// that it is. The discriminants are what the `ended` column stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EndReason {
+    #[default]
+    Eof = 0,
+    IdleTimeout = 1,
+    TotalDeadline = 2,
+}
+
+impl EndReason {
+    /// An unknown value reads as EOF, so a row never claims a timeout it
+    /// did not have.
+    pub fn from_db(v: i64) -> EndReason {
+        match v {
+            1 => EndReason::IdleTimeout,
+            2 => EndReason::TotalDeadline,
+            _ => EndReason::Eof,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum ReadOutcome {
-    Complete(Vec<u8>),
+    Complete(Vec<u8>, EndReason),
     TooLarge,
     Empty,
 }
 
-/// EOF, idle timeout, or the total deadline returns the bytes received so far.
-/// Exceeding the size cap aborts. The total deadline prevents a client from
-/// keeping the connection open indefinitely by sending just before each idle
-/// timeout.
+/// EOF, idle timeout, or the total deadline returns the bytes received so far
+/// and which of the three ended the read. Exceeding the size cap aborts. The
+/// total deadline prevents a client from keeping the connection open
+/// indefinitely by sending just before each idle timeout.
 pub async fn read_paste<R: AsyncRead + Unpin>(
     stream: &mut R,
     cap: usize,
@@ -23,11 +46,14 @@ pub async fn read_paste<R: AsyncRead + Unpin>(
     let deadline = Instant::now() + total;
     let mut data = Vec::new();
     let mut buf = [0u8; 8192];
-    loop {
+    let ended = loop {
         let next = (Instant::now() + idle).min(deadline);
         match timeout_at(next, stream.read(&mut buf)).await {
-            Err(_) => break,    // idle timeout or total deadline: what arrived is the paste
-            Ok(Ok(0)) => break, // EOF
+            // What arrived is the paste. When both timers fall on the same
+            // instant, `next` is the deadline and the deadline wins.
+            Err(_) if next == deadline => break EndReason::TotalDeadline,
+            Err(_) => break EndReason::IdleTimeout,
+            Ok(Ok(0)) => break EndReason::Eof,
             Ok(Ok(n)) => {
                 if data.len() + n > cap {
                     return Ok(ReadOutcome::TooLarge);
@@ -36,11 +62,11 @@ pub async fn read_paste<R: AsyncRead + Unpin>(
             }
             Ok(Err(e)) => return Err(e),
         }
-    }
+    };
     if data.is_empty() {
         Ok(ReadOutcome::Empty)
     } else {
-        Ok(ReadOutcome::Complete(data))
+        Ok(ReadOutcome::Complete(data, ended))
     }
 }
 
@@ -108,7 +134,10 @@ mod tests {
         });
         let out = read_paste(&mut r, 1024, LONG, LONG).await.unwrap();
         writer.await.unwrap();
-        assert_eq!(out, ReadOutcome::Complete(b"hello world".to_vec()));
+        assert_eq!(
+            out,
+            ReadOutcome::Complete(b"hello world".to_vec(), EndReason::Eof)
+        );
     }
 
     #[tokio::test]
@@ -138,7 +167,7 @@ mod tests {
         });
         let out = read_paste(&mut r, 100, LONG, LONG).await.unwrap();
         writer.await.unwrap();
-        assert_eq!(out, ReadOutcome::Complete(vec![7u8; 100]));
+        assert_eq!(out, ReadOutcome::Complete(vec![7u8; 100], EndReason::Eof));
     }
 
     #[tokio::test]
@@ -154,7 +183,10 @@ mod tests {
             .await
             .unwrap();
         writer.abort();
-        assert_eq!(out, ReadOutcome::Complete(b"partial".to_vec()));
+        assert_eq!(
+            out,
+            ReadOutcome::Complete(b"partial".to_vec(), EndReason::IdleTimeout)
+        );
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
@@ -182,7 +214,42 @@ mod tests {
         // deadline fired near 700ms, well before the dripper could ever stop on its own
         assert!(start.elapsed() >= Duration::from_millis(600));
         assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(matches!(out, ReadOutcome::Complete(_)));
+        assert!(matches!(
+            out,
+            ReadOutcome::Complete(_, EndReason::TotalDeadline)
+        ));
+    }
+
+    /// Idle timer and deadline on the same instant: the deadline wins.
+    #[tokio::test]
+    async fn deadline_wins_a_tie_with_the_idle_timer() {
+        let (mut w, mut r) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            w.write_all(b"partial").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(w);
+        });
+        let t = Duration::from_millis(200);
+        let out = read_paste(&mut r, 1024, t, t).await.unwrap();
+        writer.abort();
+        assert_eq!(
+            out,
+            ReadOutcome::Complete(b"partial".to_vec(), EndReason::TotalDeadline)
+        );
+    }
+
+    #[test]
+    fn end_reason_round_trips_through_the_column() {
+        for e in [
+            EndReason::Eof,
+            EndReason::IdleTimeout,
+            EndReason::TotalDeadline,
+        ] {
+            assert_eq!(EndReason::from_db(e as i64), e);
+        }
+        assert_eq!(EndReason::from_db(7), EndReason::Eof);
+        assert_eq!(EndReason::from_db(-1), EndReason::Eof);
+        assert_eq!(EndReason::default(), EndReason::Eof);
     }
 
     #[test]
@@ -302,7 +369,7 @@ mod tests {
                 });
                 let out = read_paste(&mut r, 20_000, LONG, LONG).await.unwrap();
                 writer.await.unwrap();
-                assert_eq!(out, ReadOutcome::Complete(data));
+                assert_eq!(out, ReadOutcome::Complete(data, EndReason::Eof));
             });
         }
     }

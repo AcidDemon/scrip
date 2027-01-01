@@ -1,4 +1,6 @@
 mod support;
+use scrip::protocol::EndReason;
+use scrip::store::NewPaste;
 use support::{far, get, post, request, serve};
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -1169,4 +1171,92 @@ async fn the_log_grammar_is_served_and_loaded() {
     let (_, _, page) = get(sv.port, &format!("/{slug}"));
     let page = String::from_utf8(page).unwrap();
     assert!(page.contains("/assets/log.js"), "{page:?}");
+}
+
+fn raw_req(
+    port: u16,
+    method: &str,
+    slug: &str,
+) -> (u16, std::collections::HashMap<String, String>, Vec<u8>) {
+    request(
+        port,
+        &format!("{method} /raw/{slug} HTTP/1.0\r\nHost: t.local\r\nContent-Length: 0\r\n\r\n"),
+        b"",
+    )
+}
+
+/// Only the TCP door stores a timeout, so the rows are written straight to
+/// the store. GET and POST both name the timer; the body stays exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_names_the_timeout_that_ended_an_upload() {
+    let sv = serve(|_| {}).await;
+    for (slug, ended, want) in [
+        ("eofpaste", EndReason::Eof, None),
+        ("idlepast", EndReason::IdleTimeout, Some("idle")),
+        ("deadpast", EndReason::TotalDeadline, Some("deadline")),
+    ] {
+        sv.ctx
+            .store
+            .insert_paste_opts(NewPaste {
+                slug,
+                body: b"bytes\n\x00\xff",
+                source_ip: "::1",
+                created_at: 1,
+                expires_at: far(),
+                ended,
+                ..Default::default()
+            })
+            .unwrap();
+        for method in ["GET", "POST"] {
+            let (st, h, body) = raw_req(sv.port, method, slug);
+            assert_eq!(st, 200, "{method} {slug}");
+            assert_eq!(
+                h.get("x-scrip-incomplete").map(String::as_str),
+                want,
+                "{method} {slug}"
+            );
+            assert_eq!(body, b"bytes\n\x00\xff", "{method} {slug}");
+        }
+    }
+}
+
+/// The read that consumes a burn paste is the only one it gets, so that
+/// read has to carry the header.
+#[tokio::test(flavor = "multi_thread")]
+async fn burn_read_carries_the_incomplete_header() {
+    let sv = serve(|_| {}).await;
+    for (slug, method) in [("burnpost", "POST"), ("burnget0", "GET")] {
+        sv.ctx
+            .store
+            .insert_paste_opts(NewPaste {
+                slug,
+                body: b"once",
+                source_ip: "::1",
+                created_at: 1,
+                expires_at: far(),
+                burn: true,
+                ended: EndReason::IdleTimeout,
+                ..Default::default()
+            })
+            .unwrap();
+        let (st, h, body) = raw_req(sv.port, method, slug);
+        assert_eq!(st, 200);
+        assert_eq!(h["x-scrip-incomplete"], "idle");
+        assert_eq!(body, b"once");
+        let (st, _, _) = raw_req(sv.port, method, slug);
+        assert_eq!(st, 404);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_uploads_never_carry_the_incomplete_header() {
+    let sv = serve(|_| {}).await;
+    let (_, _, body) = post(sv.port, b"plain", "");
+    let (st, h, _) = get(sv.port, &format!("/raw/{}", slug_of(&body)));
+    assert_eq!(st, 200);
+    assert!(!h.contains_key("x-scrip-incomplete"), "{h:?}");
+    let (_, _, body) = post_path(sv.port, "/?burn=1", b"burn");
+    let (st, h, _) = raw_req(sv.port, "POST", &slug_of(&body));
+    assert_eq!(st, 200);
+    assert!(!h.contains_key("x-scrip-incomplete"), "{h:?}");
 }

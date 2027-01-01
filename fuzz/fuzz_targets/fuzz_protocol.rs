@@ -49,7 +49,7 @@ fuzz_target!(|input: Input| {
         writer.abort();
         // Prefix, not equality: a timeout can legitimately truncate. Under
         // the cap it must not.
-        if let scrip::protocol::ReadOutcome::Complete(v) = out {
+        if let scrip::protocol::ReadOutcome::Complete(v, _) = out {
             assert!(v.len() <= cap);
             assert_eq!(&v[..], &input.data[..v.len()]);
             if input.data.len() <= cap {

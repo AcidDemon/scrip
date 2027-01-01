@@ -14,6 +14,7 @@ use crate::config::LogPastes;
 use crate::intake::{
     note_rate_refusal, now_epoch, store_paste, Ctx, PasteOpts, StoreOutcome, SOURCE_CAPPED_MSG,
 };
+use crate::protocol::EndReason;
 
 /// Bounds header read time at the hyper level (installed in `serve()`).
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -494,13 +495,19 @@ async fn view(State(ctx): State<Arc<Ctx>>, Path(slug): Path<String>, _gate: Read
     }
 }
 
-fn raw_response(body: Vec<u8>) -> Response {
-    Response::builder()
+/// `ended` other than EOF adds `X-Scrip-Incomplete` with the timer that
+/// ended the upload; the viewer shows a notice for it.
+fn raw_response(body: Vec<u8>, ended: EndReason) -> Response {
+    let mut b = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from(body))
-        .unwrap()
+        .header(header::CACHE_CONTROL, "no-store");
+    match ended {
+        EndReason::Eof => {}
+        EndReason::IdleTimeout => b = b.header("x-scrip-incomplete", "idle"),
+        EndReason::TotalDeadline => b = b.header("x-scrip-incomplete", "deadline"),
+    }
+    b.body(Body::from(body)).unwrap()
 }
 
 async fn raw(
@@ -521,7 +528,7 @@ async fn raw(
         let st = ctx.store.clone();
         let id = db_slug(&slug);
         return match tokio::task::spawn_blocking(move || st.burn_status(&id)).await {
-            Ok(Ok(Some(_))) => raw_response(Vec::new()),
+            Ok(Ok(Some(_))) => raw_response(Vec::new(), EndReason::Eof),
             Ok(Ok(None)) => text(StatusCode::NOT_FOUND, "not found\n".into()),
             _ => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
         };
@@ -530,10 +537,10 @@ async fn raw(
     // rows fall through to the plain read below.
     let st = ctx.store.clone();
     let id = db_slug(&slug);
-    match tokio::task::spawn_blocking(move || st.claim_burn(&id)).await {
-        Ok(Ok(Some(body))) => {
-            return match unsealed(&slug, body) {
-                Some(plain) => raw_response(plain),
+    match tokio::task::spawn_blocking(move || st.claim_burn_stored(&id)).await {
+        Ok(Ok(Some(p))) => {
+            return match unsealed(&slug, p.body) {
+                Some(plain) => raw_response(plain, p.ended),
                 None => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
             }
         }
@@ -542,9 +549,9 @@ async fn raw(
     }
     let st = ctx.store.clone();
     let id = db_slug(&slug);
-    match tokio::task::spawn_blocking(move || st.get_paste(&id)).await {
-        Ok(Ok(Some(body))) => match unsealed(&slug, body) {
-            Some(plain) => raw_response(plain),
+    match tokio::task::spawn_blocking(move || st.get_stored(&id)).await {
+        Ok(Ok(Some(p))) => match unsealed(&slug, p.body) {
+            Some(plain) => raw_response(plain, p.ended),
             None => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
         },
         Ok(Ok(None)) => text(StatusCode::NOT_FOUND, "not found\n".into()),
@@ -726,7 +733,11 @@ async fn create(
         &ctx,
         ip,
         Arc::new(body.to_vec()),
-        PasteOpts { ttl_secs, burn },
+        PasteOpts {
+            ttl_secs,
+            burn,
+            ..Default::default()
+        },
     )
     .await
     {
