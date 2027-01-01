@@ -71,7 +71,21 @@ curl --data-binary @main.rs https://paste.example.com/
 `curl -F file=@main.rs https://paste.example.com/` works as well. scrip stores
 the file, not the form curl wraps around it. One file per upload.
 
-Both write paths return the same thing, a URL on stdout.
+To get the URL, the delete token and the expiry together, ask for JSON:
+
+```sh
+curl -H 'Accept: application/json' --data-binary @main.rs https://paste.example.com/
+```
+
+```json
+{"url":"https://paste.example.com/abcd1234","raw_url":"https://paste.example.com/raw/abcd1234","delete_token":"0123456789abcdef0123456789abcdef","expires_at":1798761600}
+```
+
+The reply is one line ending in a newline, and `expires_at` is in Unix seconds.
+`X-Delete-Token` is still sent, and errors are still plain text. Any other
+`Accept` value, including curl's default `*/*`, gets the plain URL.
+
+By default, both write paths return the same thing, a URL on stdout.
 
 The TCP port refuses what port scanners send to identify a service: a first
 line with control bytes text does not use (TLS and binary protocol probes, but
