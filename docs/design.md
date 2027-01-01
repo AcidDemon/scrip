@@ -198,9 +198,14 @@ For HTTP, the source is `client_ip`. It reads `X-Forwarded-For` only when the
 peer lies in a network listed in `trusted_proxies` (by default `127.0.0.0/8`
 and `::1/128`), and then walks the entries from the right: the last header line
 first, and the last entry of a line first. Every entry inside a trusted network
-is a proxy hop and is passed over; the first entry outside them is the client,
-and nothing to its left is read. An entry that does not parse, a walk past 32
-entries, a header of trusted hops only, or no header gives the peer. Peer,
+that is not loopback is a proxy hop and is passed over; the first entry that
+is loopback or outside them is the client, and nothing to its left is read. A
+loopback entry ends the walk whatever the list says: it only shows that
+something on the host reached the proxy, and a relay such as sslh or stunnel
+writes no entry of its own, so walking past it would believe its client. Such
+clients share one loopback source, as they did before the list existed. An
+entry that does not parse, a walk past 32 entries, a header of nothing but
+trusted hops that are not loopback, or no header gives the peer. Peer,
 entries and networks are compared in canonical form, so an IPv4-mapped address
 matches IPv4 networks. The config refuses a /0 in either family, since it
 would let every client name its own address.

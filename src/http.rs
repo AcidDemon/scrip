@@ -359,17 +359,26 @@ const MAX_FORWARDED_HOPS: usize = 32;
 /// Who sent the request. X-Forwarded-For is read only when the peer is in a
 /// `trusted` network, and then from the right: the last header line first
 /// (HAProxy/Traefik append a new line rather than editing the client's) and
-/// the last entry of a line first. Each trusted entry is a proxy of ours and
-/// is passed over; the first entry that is not trusted is the client. Every
-/// entry to its left was written by someone we do not trust, so it is never
-/// read. An entry that does not parse, a walk longer than
-/// `MAX_FORWARDED_HOPS`, or a chain of nothing but trusted hops gives the
-/// peer, never a partly read value.
+/// the last entry of a line first. A trusted entry that is not loopback is a
+/// proxy of ours and is passed over. The first entry that is loopback or not
+/// trusted is the client. Every entry to its left was written by someone we
+/// do not trust, so it is never read.
+///
+/// A loopback entry ends the walk whatever `trusted` says. All it tells us is
+/// that something on this host reached the proxy, and that may be a relay
+/// that writes no header of its own (sslh, stunnel, a Tor onion service, an
+/// SSH tunnel). Walking past it would believe whatever the relay's client
+/// wrote. Such clients count as one loopback source instead, as they did
+/// before `trusted` existed.
+///
+/// An entry that does not parse, a walk longer than `MAX_FORWARDED_HOPS`, or
+/// a chain of nothing but trusted hops gives the peer, never a partly read
+/// value.
 ///
 /// Peer and entries are canonicalized: an IPv4-mapped ::ffff:a.b.c.d must
-/// come out as its v4 address so v4 networks and bans match it and it keys
-/// as itself, not as ::/64. `trusted` must hold mapped networks in their v4
-/// form too, as `Config::trusted_nets` returns them.
+/// come out as its v4 address so v4 networks, bans and the loopback test
+/// match it and it keys as itself, not as ::/64. `trusted` must hold mapped
+/// networks in their v4 form too, as `Config::trusted_nets` returns them.
 pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> IpAddr {
     let is_trusted = |ip: &IpAddr| trusted.iter().any(|n| n.contains(ip));
     let peer = peer.to_canonical();
@@ -392,7 +401,7 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> IpAddr
                 return peer;
             };
             let ip = ip.to_canonical();
-            if !is_trusted(&ip) {
+            if ip.is_loopback() || !is_trusted(&ip) {
                 return ip;
             }
         }
@@ -967,18 +976,35 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_for_default_list_walks_past_a_loopback_entry() {
-        // The one case where the default list differs from believing the
-        // last entry: a loopback entry is a proxy of ours, not the client.
+    fn forwarded_for_a_loopback_entry_ends_the_walk() {
+        // A relay on this host (sslh, stunnel, an onion service) reaches the
+        // proxy from loopback and writes no entry. The proxy then appends
+        // loopback after whatever the client sent, so the client's own entry
+        // must not be believed. This is what believing the last entry gives.
         let d = default_nets();
         let lo = ip("127.0.0.1");
         assert_eq!(
             client_ip(lo, &xff(&["203.0.113.5, 127.0.0.1"]), &d),
-            ip("203.0.113.5")
+            ip("127.0.0.1")
         );
         assert_eq!(
             client_ip(ip("::1"), &xff(&["2001:db8::5, ::1"]), &d),
-            ip("2001:db8::5")
+            ip("::1")
+        );
+        assert_eq!(
+            client_ip(lo, &xff(&["203.0.113.5, ::ffff:127.0.0.1"]), &d),
+            ip("127.0.0.1")
+        );
+        // also when the list trusts a proxy on a bridge and that proxy is
+        // the peer
+        let t = nets(&["127.0.0.0/8", "::1/128", "10.89.0.2/32"]);
+        assert_eq!(
+            client_ip(ip("10.89.0.2"), &xff(&["203.0.113.5, 127.0.0.1"]), &t),
+            ip("127.0.0.1")
+        );
+        assert_eq!(
+            client_ip(ip("10.89.0.2"), &xff(&["203.0.113.5", "::1"]), &t),
+            ip("::1")
         );
     }
 
@@ -1242,7 +1268,7 @@ mod tests {
 
         proptest! {
             #[test]
-            fn answer_is_the_peer_or_the_first_untrusted_entry(
+            fn answer_is_the_peer_or_the_first_loopback_or_untrusted_entry(
                 peer in proptest::sample::select(ADDRS),
                 trusted in proptest::sample::subsequence(NETS, 0..=NETS.len()),
                 lines in prop::collection::vec(
@@ -1259,11 +1285,12 @@ mod tests {
                 if got == peer {
                     return Ok(());
                 }
-                // not the peer: then an entry of the header, outside every
-                // trusted network, with nothing but trusted hops to its right,
-                // within the first 32 entries of the walk
+                // not the peer: then an entry of the header that is loopback
+                // or outside every trusted network, with nothing but trusted
+                // hops that are not loopback to its right, within the first
+                // 32 entries of the walk
                 prop_assert!(is_trusted(&peer));
-                prop_assert!(!is_trusted(&got), "{got} is trusted");
+                prop_assert!(got.is_loopback() || !is_trusted(&got), "{got} is a trusted proxy");
                 let walk: Vec<&String> = lines.iter().rev().flat_map(|l| l.iter().rev()).collect();
                 let pos = walk
                     .iter()
@@ -1273,7 +1300,13 @@ mod tests {
                 prop_assert!(pos < 32);
                 for e in &walk[..pos] {
                     let a = e.trim().parse::<IpAddr>();
-                    prop_assert!(a.is_ok_and(|a| is_trusted(&a.to_canonical())), "{e} right of {got}");
+                    prop_assert!(
+                        a.is_ok_and(|a| {
+                            let a = a.to_canonical();
+                            is_trusted(&a) && !a.is_loopback()
+                        }),
+                        "{e} right of {got}"
+                    );
                 }
             }
         }

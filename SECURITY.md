@@ -36,12 +36,14 @@ These documented behaviors are out of scope:
   database file
 - `X-Forwarded-For` being believed from the networks in `trusted_proxies`
   (loopback by default): scrip reads it from the right, passes over entries
-  inside those networks and takes the first one outside them, so a host in a
-  listed network can name any client address. That is the documented contract
-  with the operator's own proxies. A /0 is refused at startup. A report that a
-  trusted network chosen by the operator can spoof addresses is out of scope;
-  a way to make scrip believe an address written by a host outside those
-  networks is in scope.
+  inside those networks and takes the first one that is loopback or outside
+  them, so a host in a listed network can name any client address. A loopback
+  entry always ends the walk, since a relay on the host cannot be told from a
+  proxy. That is the documented contract with the operator's own proxies, and
+  each listed hop must write the address it received the connection from. A
+  /0 is refused at startup. A report that a trusted network chosen by the
+  operator can spoof addresses is out of scope; a way to make scrip believe
+  an address written by a host outside those networks is in scope.
 
 ## Deployment
 

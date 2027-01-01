@@ -142,6 +142,45 @@ async fn banned_client_cannot_bypass_via_non_ascii_entry_in_a_merged_line() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loopback_entry_is_not_walked_past_with_the_default_list() {
+    // A relay on the host (sslh, stunnel, an onion service) reaches the proxy
+    // from 127.0.0.1 and writes no entry, so the proxy appends 127.0.0.1
+    // after whatever the client sent. The client's own entry must buy
+    // neither a bucket, nor a way round a ban, nor a ban on someone else.
+    let a = "X-Forwarded-For: 203.0.113.5, 127.0.0.1\r\n";
+    let b = "X-Forwarded-For: 203.0.113.6, 127.0.0.1\r\n";
+    let sv = serve(|c| {
+        c.rate_burst = 1.0;
+        c.rate_per_minute = 0.6;
+        c.autoban_threshold = 1;
+    })
+    .await;
+    assert_eq!(post(sv.port, b"a", a).0, 200);
+    assert_eq!(post(sv.port, b"b", b).0, 429, "one loopback bucket");
+    assert_eq!(post(sv.port, b"a", a).0, 429);
+    assert!(
+        sv.ctx.store.ban_rows().unwrap().is_empty(),
+        "a client's own entry got banned: {:?}",
+        sv.ctx.store.ban_rows().unwrap()
+    );
+    let strikes = sv.ctx.store.offense_strikes().unwrap();
+    assert!(
+        strikes.keys().all(|k| k == "127.0.0.1/32"),
+        "strikes went to a client's own entry: {strikes:?}"
+    );
+
+    let sv = serve(|_| {}).await;
+    sv.ctx
+        .bans
+        .replace(vec![("203.0.113.5/32".parse().unwrap(), None)]);
+    assert_eq!(
+        post(sv.port, b"a", a).0,
+        200,
+        "a named ban is not the source"
+    );
+}
+
 // The test peer is always 127.0.0.1. These set trusted_proxies so that it is
 // either a named proxy of ours or a peer we do not trust; a peer off loopback
 // cannot be had without listening outside 127.0.0.1.

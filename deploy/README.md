@@ -215,9 +215,25 @@ Append `X-Forwarded-For` to requests so scrip sees client IPs for rate limiting.
 scrip believes that header only from the networks in `trusted_proxies`, by
 default `["127.0.0.0/8", "::1/128"]`. With more than one proxy of yours in a
 row, list the address of each: scrip walks the header from the right, passes
-over every listed hop, and takes the first address it does not trust as the
-client. List only proxies you run. Anyone inside a listed network can put any
-client address they like in the header.
+over every listed hop that is not loopback, and takes the first address that
+is loopback or that it does not trust as the client. List only proxies you
+run. Anyone inside a listed network can put any client address they like in
+the header.
+
+Every proxy you list must write the address its own connection came from,
+either by appending it to `X-Forwarded-For` (nginx
+`$proxy_add_x_forwarded_for`) or by replacing the header with it. A proxy that
+passes a client's header on unchanged lets that client choose its address.
+
+A loopback entry means that something on the host reached the proxy, and
+scrip cannot tell a second proxy from a relay that writes no header. So a
+loopback entry always ends the walk. Clients that come in through sslh,
+stunnel, a Tor onion service or an SSH tunnel all count as one loopback
+source, as they did before `trusted_proxies` existed. To tell them apart, the
+relay has to keep the source address, with sslh `--transparent` or the PROXY
+protocol towards the proxy. If you run two proxies of your own on one host,
+let the inner one pass the header on without adding an entry, or let the two
+talk over an address that is not loopback and list that address.
 
 ## Logging
 
