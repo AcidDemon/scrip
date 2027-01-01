@@ -243,7 +243,7 @@ fn html(status: StatusCode, body: impl Into<Body>) -> Response {
         .unwrap()
 }
 
-/// Host part of base_url, for the `nc <host> 9999` line on the landing page.
+/// Host part of base_url, for the netcat line on the landing page.
 fn base_host(base_url: &str) -> &str {
     let authority = base_url
         .split_once("://")
@@ -401,11 +401,17 @@ async fn landing(State(ctx): State<Arc<Ctx>>) -> Response {
         .as_deref()
         .and_then(|a| a.split_once('@'))
         .unwrap_or(("", ""));
+    let tcp_port = c
+        .public_tcp_port
+        .or_else(|| c.listen_tcp.first().map(SocketAddr::port))
+        .unwrap_or_default();
     html(
         StatusCode::OK,
         LANDING
             .replace("{base_url}", &c.base_url)
             .replace("{host}", base_host(&c.base_url))
+            .replace("{tcp_port}", &tcp_port.to_string())
+            .replace("{idle_timeout_secs}", &c.idle_timeout_secs.to_string())
             .replace("{max_paste_size}", &human_bytes(c.max_paste_bytes))
             .replace("{retention_days}", &c.retention_days.to_string())
             .replace("{rate_per_minute}", &human_rate(c.rate_per_minute))

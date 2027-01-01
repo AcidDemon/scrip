@@ -46,7 +46,7 @@
       <p>Upload over TCP or HTTP. TCP accepts paste content until EOF and works with any client that can open a socket.</p>
       <p class="note">with netcat:</p>
       <div class="cmd">
-        <pre id="x1" data-cmd="journalctl -u nginx -n 200 | nc {host} 9999"><span class="f">journalctl</span> -u nginx -n 200 | <span class="k">nc</span> <span class="s">{host}</span> 9999</pre>
+        <pre id="x1" data-cmd="journalctl -u nginx -n 200 | nc -N {host} {tcp_port}"><span class="f">journalctl</span> -u nginx -n 200 | <span class="k">nc</span> -N <span class="s">{host}</span> {tcp_port}</pre>
         <button type="button" data-copy="x1"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="5.4" y="5.4" width="8.2" height="8.2" rx="1.2"/><path d="M10.6 5.4V3.6a1.2 1.2 0 0 0-1.2-1.2H3.6a1.2 1.2 0 0 0-1.2 1.2v5.8a1.2 1.2 0 0 0 1.2 1.2h1.8"/></svg>copy</button>
       </div>
       <p class="note">with HTTP, including the options below:</p>
@@ -54,7 +54,8 @@
         <pre id="x2" data-cmd="curl --data-binary @report.txt {base_url}/"><span class="k">curl</span> --data-binary @report.txt <span class="s">{base_url}/</span></pre>
         <button type="button" data-copy="x2"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="5.4" y="5.4" width="8.2" height="8.2" rx="1.2"/><path d="M10.6 5.4V3.6a1.2 1.2 0 0 0-1.2-1.2H3.6a1.2 1.2 0 0 0-1.2 1.2v5.8a1.2 1.2 0 0 0 1.2 1.2h1.8"/></svg>copy</button>
       </div>
-      <p class="note">Handy shell function: <code>scrip() { nc {host} 9999; }</code> then <code>dmesg | scrip</code>.</p>
+      <p class="note">Handy shell function: <code>scrip() { nc -N {host} {tcp_port}; }</code> then <code>dmesg | scrip</code>.</p>
+      <p class="note">OpenBSD netcat needs <code>-N</code> to close the connection when its input ends. GNU netcat wants <code>-q1</code>, busybox does it by itself. Without it, scrip answers after {idle_timeout_secs} s of silence.</p>
     </section>
 
     <section id="read">

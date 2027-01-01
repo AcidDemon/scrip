@@ -182,6 +182,7 @@ lives at `/etc/scrip/scrip.toml` unless `--config` says otherwise.
 | `base_url` | `http://localhost:8080` | prefix for returned links |
 | `listen_tcp` | `["[::]:9999", "0.0.0.0:9999"]` | raw paste listeners |
 | `listen_http` | `["127.0.0.1:8080"]` | HTTP listeners, empty disables HTTP |
+| `public_tcp_port` | unset | TCP port the landing page shows when a NAT or load balancer maps another port to `listen_tcp` |
 | `db_path` | `scrip.db` | SQLite file |
 | `max_paste_bytes` | `524288` | size cap per paste |
 | `quota_bytes` | `1073741824` | total store cap, evicts expired and half-aged pastes before refusing |
