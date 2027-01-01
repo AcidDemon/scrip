@@ -429,6 +429,28 @@ async fn four_sibling_autobans_escalate_the_fifth_to_a_48_ban() {
         .is_banned("2001:db8:1:aaaa::1".parse().unwrap(), now_epoch()));
 }
 
+/// Waits until the per-source connection slots hold exactly `slots`,
+/// instead of sleeping and hoping the accept or close has landed.
+async fn wait_source_slots(ctx: &Ctx, slots: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let held: usize = ctx
+            .per_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .sum();
+        if held == slots {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "per-source slots hold {held}, expected {slots}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_rate_limit_refusals_feed_the_autoban_tracker() {
     // "too many connections" (the per-source connection cap) and "rate
@@ -475,7 +497,7 @@ async fn only_rate_limit_refusals_feed_the_autoban_tracker() {
     .unwrap();
     // let the accept loop register the held connection (and its per_source
     // slot) before the cap-refusal connections race in behind it.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_source_slots(&ctx, 1).await;
 
     tokio::task::spawn_blocking(move || {
         for _ in 0..5 {
@@ -495,7 +517,7 @@ async fn only_rate_limit_refusals_feed_the_autoban_tracker() {
     );
 
     drop(held); // free the per-source slot
-    tokio::time::sleep(Duration::from_millis(200)).await; // let the server notice the close
+    wait_source_slots(&ctx, 0).await; // let the server notice the close
 
     // Consume the single rate-limit burst token with a real paste.
     let first = tokio::task::spawn_blocking(move || {
@@ -510,6 +532,9 @@ async fn only_rate_limit_refusals_feed_the_autoban_tracker() {
     .await
     .unwrap();
     assert!(first.starts_with("https://"), "reply: {first:?}");
+    // The first connection's slot is released only after its reply drains,
+    // which can trail the client seeing EOF under load.
+    wait_source_slots(&ctx, 0).await;
 
     // The very next paste is genuinely rate-limited: with threshold = 1
     // this single refusal must trip the ban immediately.
