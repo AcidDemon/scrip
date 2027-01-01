@@ -284,7 +284,7 @@ test("copy switches to plain text as the colours button does", async () => {
   byButton.press("c");
   byCopy.press("y");
   assert.deepEqual(snapshot(byCopy), snapshot(byButton));
-  assert.equal(byCopy.elements.c.className, "hljs nowrap");
+  assert.equal(byCopy.elements.c.className, "hljs language-python nowrap");
 });
 
 test("copy in plain text, or of a paste without escape sequences, leaves the page as it was", async () => {

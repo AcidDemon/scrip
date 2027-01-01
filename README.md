@@ -98,7 +98,8 @@ put any line in front of it, or upload it with curl as above.
 ## Read
 
 `https://paste.example.com/<slug>` is the viewer. Language detection is
-automatic, and the picker in the status bar overrides it, as does `?lang=rust`.
+automatic and looks at the first 4 KiB of the paste; the picker in the status
+bar overrides it, as does `?lang=rust`.
 Logs are the exception: `?lang=log` covers journalctl, syslog and the usual
 bracketed-level formats, but it never wins detection on its own, because a log
 grammar matches a little of almost any text.

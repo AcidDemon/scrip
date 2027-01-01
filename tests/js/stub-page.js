@@ -168,6 +168,7 @@ async function openPaste({
     },
     hljs: {
       getLanguage: () => null,
+      highlightAuto: () => ({ language: "python" }),
       highlightElement(el) {
         highlighted.push(el.textContent);
         el.classList.add("hljs");
