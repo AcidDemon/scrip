@@ -156,7 +156,6 @@
   var langPick = document.getElementById("langpick");
   var raw = "";
   var expiry = "";
-  var highlighted = false;
 
   document.getElementById("rawlink").href = "/raw/" + slug;
 
@@ -405,7 +404,6 @@
     c.textContent = raw;
     // Clear highlight.js's marker so it can highlight again after a language change.
     delete c.dataset.highlighted;
-    highlighted = false;
     // Trailing newline trimmed first, or the count is one ahead of the rows
     // wrapLines renders.
     var lines = raw.replace(/\n$/, "").split("\n");
@@ -416,6 +414,7 @@
       parts.push("highlighting and line numbers off, over " + MAX_NUMBERED_LINES + " lines");
       linesBtn.hidden = true;
       langPick.hidden = true;
+      applyWrap();
       facts.textContent = parts.join(" · ");
       return;
     }
@@ -436,7 +435,6 @@
         langPick.value = LANGS.indexOf(detected) >= 0 ? detected : "plain";
       }
       wrapLines();
-      highlighted = true;
     }
     applyLines();
     applyWrap();
@@ -452,7 +450,7 @@
     else if (e.key === "r") { window.open("/raw/" + slug, "_blank", "noopener"); }
     else if (e.key === "d") { doDownload(); }
     else if (e.key === "w") { wrapBtn.click(); }
-    else if (e.key === "l") { linesBtn.click(); }
+    else if (e.key === "l" && !linesBtn.hidden) { linesBtn.click(); }
     else { return; }
     e.preventDefault();
   });

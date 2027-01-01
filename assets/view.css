@@ -118,3 +118,6 @@ code {
   -webkit-user-select: none;
 }
 #incomplete[hidden] { display: none; }
+/* `#bar button` sets a display, which beats the browser's own [hidden]
+   rule, so a bar control that render hides stayed on the page. */
+#bar [hidden] { display: none; }

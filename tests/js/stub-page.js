@@ -8,6 +8,7 @@ const SOURCE = fs.readFileSync(path.join(__dirname, "../../assets/view.js"), "ut
 
 function stubElement() {
   const classes = new Set();
+  const listeners = {};
   let text = "";
   return {
     style: {},
@@ -32,7 +33,13 @@ function stubElement() {
       classes.clear();
       for (const c of String(v).split(/\s+/)) if (c) classes.add(c);
     },
-    addEventListener() {},
+    addEventListener(type, fn) {
+      (listeners[type] ||= []).push(fn);
+    },
+    // Like HTMLElement.click(): runs the click listeners, hidden or not.
+    click() {
+      for (const fn of listeners.click || []) fn({ preventDefault() {} });
+    },
     appendChild() {},
     querySelector: () => null,
     querySelectorAll: () => [],
@@ -60,6 +67,7 @@ async function openPaste({ body, headers = {}, search = "", saved = {}, localMs 
   const elements = {};
   const element = (id) => (elements[id] ||= stubElement());
   const storage = new Map(Object.entries(saved));
+  const keydown = [];
   class LocalDate extends Date {
     static now() {
       return localMs;
@@ -69,7 +77,9 @@ async function openPaste({ body, headers = {}, search = "", saved = {}, localMs 
     document: {
       getElementById: element,
       createElement: stubElement,
-      addEventListener() {},
+      addEventListener(type, fn) {
+        if (type === "keydown") keydown.push(fn);
+      },
       head: { appendChild() {} },
       body: { style: {}, appendChild() {}, removeChild() {} },
     },
@@ -102,7 +112,11 @@ async function openPaste({ body, headers = {}, search = "", saved = {}, localMs 
   vm.createContext(context);
   vm.runInContext(SOURCE, context);
   await new Promise((resolve) => setImmediate(resolve));
-  return { elements, storage };
+  // A key pressed on the page itself, not in a form control.
+  const press = (key) => {
+    for (const fn of keydown) fn({ key, target: { tagName: "BODY" }, preventDefault() {} });
+  };
+  return { elements, storage, press };
 }
 
 module.exports = { openPaste };
