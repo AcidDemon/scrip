@@ -23,6 +23,7 @@ pub enum LogPastes {
 pub struct Config {
     pub listen_tcp: Vec<SocketAddr>,
     pub listen_http: Vec<SocketAddr>,
+    pub public_tcp_port: Option<u16>,
     pub base_url: String,
     pub db_path: PathBuf,
     pub max_paste_bytes: u64,
@@ -61,6 +62,7 @@ impl Default for Config {
                 "0.0.0.0:9999".parse().unwrap(),
             ],
             listen_http: vec!["127.0.0.1:8080".parse().unwrap()],
+            public_tcp_port: None,
             base_url: "http://localhost:8080".into(),
             db_path: "scrip.db".into(),
             max_paste_bytes: 512 * 1024,
@@ -127,6 +129,9 @@ impl Config {
     pub fn validate(&self) -> Result<(), String> {
         if self.listen_tcp.is_empty() {
             return Err("listen_tcp must not be empty".into());
+        }
+        if self.public_tcp_port == Some(0) {
+            return Err("public_tcp_port must be at least 1".into());
         }
         let scheme_len = if self.base_url.starts_with("http://") {
             Some(7)
@@ -207,8 +212,20 @@ mod tests {
         assert_eq!(c.read_burst, 60.0);
         assert_eq!(c.idle_timeout_secs, 5);
         assert_eq!(c.total_deadline_secs, 30);
+        assert_eq!(c.public_tcp_port, None);
         assert!(!c.listen_tcp.is_empty());
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn public_tcp_port_parses_and_refuses_zero() {
+        let c: Config = toml::from_str("public_tcp_port = 443\n").unwrap();
+        assert_eq!(c.public_tcp_port, Some(443));
+        assert!(c.validate().is_ok());
+
+        let c: Config = toml::from_str("public_tcp_port = 0\n").unwrap();
+        assert_eq!(c.public_tcp_port, Some(0));
+        assert!(c.validate().is_err(), "public_tcp_port = 0 must be refused");
     }
 
     #[test]
