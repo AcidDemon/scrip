@@ -28,12 +28,17 @@ pub struct Ctx {
     pub conn_sem: Arc<Semaphore>,
     pub per_source: Mutex<HashMap<IpAddr, usize>>,
     pub violations: ViolationTracker,
+    /// `config.trusted_proxies`, parsed once for `http::client_ip`.
+    pub trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 impl Ctx {
     /// Builds the shared limits from config. Tests can override the slug source.
     pub fn new(config: Config, store: Store) -> Ctx {
         Ctx {
+            // `validate` refuses a list that does not parse before we get
+            // here; a config that skipped it believes no proxy at all.
+            trusted_proxies: config.trusted_nets().unwrap_or_default(),
             limiter: RateLimiter::new(config.rate_per_minute, config.rate_burst),
             read_limiter: RateLimiter::new(config.read_rate_per_min, config.read_burst),
             bans: BanList::new(),

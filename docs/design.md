@@ -194,13 +194,24 @@ is ineffective. IPv6 sources also share a budget per /48 at
 count, and auto-ban threshold. A routed /48 contains 65,536 /64s, which would
 each receive a separate allowance without the aggregate limit.
 
-For HTTP, the source is `client_ip`, which trusts `X-Forwarded-For` only
-from loopback. A source that still resolves to loopback is the proxy itself (or
+For HTTP, the source is `client_ip`. It reads `X-Forwarded-For` only when the
+peer lies in a network listed in `trusted_proxies` (by default `127.0.0.0/8`
+and `::1/128`), and then walks the entries from the right: the last header line
+first, and the last entry of a line first. Every entry inside a trusted network
+is a proxy hop and is passed over; the first entry outside them is the client,
+and nothing to its left is read. An entry that does not parse, a walk past 32
+entries, a header of trusted hops only, or no header gives the peer. Peer,
+entries and networks are compared in canonical form, so an IPv4-mapped address
+matches IPv4 networks. The config refuses a /0 in either family, since it
+would let every client name its own address.
+
+A source that still resolves to loopback is the proxy itself (or
 a local client) and is exempt from the connection cap, and is never a ban
 target: a missing forwarded header would otherwise cap the whole site at one
 source's budget, or ban the proxy on its own behalf. Its strikes are still
 recorded, so a misconfigured proxy is visible in the journal and in the
-`offense` table.
+`offense` table. A trusted proxy on any other address has neither exemption:
+if it sends no forwarded header, its own address is the source.
 
 ## Banlist
 
