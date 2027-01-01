@@ -110,6 +110,49 @@ takes all of these. The request-line rule wants CRLF because a terminal sends LF
 for the check. The HTTP path has none of this: a POST body that looks like a
 request is ordinary content there.
 
+A TCP proxy in front of the port hides every client behind its own address.
+With `tcp_proxy_protocol` on (it is off by default), a connection from a peer
+in `trusted_proxies` has to start with a PROXY protocol header, and the
+address in it is the source for everything after: ban, connection cap, rate
+limit, paste cap and log line. `src/proxy_protocol.rs` parses it without I/O.
+It takes the bytes read so far and answers with the header's length and
+source, "need more", or invalid:
+
+- Version 1 is one line of at most 107 bytes with CRLF. `TCP4` and `TCP6`
+  need two addresses of that family and two decimal ports. After `UNKNOWN`
+  the rest of the line is ignored.
+- Version 2 is the 12-byte signature, the version and command byte, the
+  family byte and a two-byte length, then that many bytes. A length over 512
+  is refused from the length field alone. Extension fields inside the length
+  are skipped. Version nibbles other than 2, commands other than `LOCAL` and
+  `PROXY`, and family or protocol values the specification does not define
+  are refused, as it requires.
+- `LOCAL` (a health check of the proxy), `UNKNOWN`, and every family but TCP
+  over IPv4 or IPv6 leave the peer as the source. The address is taken in
+  canonical form, so a mapped address is IPv4, and a loopback address is
+  loopback, with the exemptions loopback has.
+
+The header is read at the start of the connection task, before the ban
+check, while the global connection permit is already held. It has its own
+limit: 5 seconds or `idle_timeout_secs`, whichever is shorter. A header that
+does not arrive in time, stops half way or does not parse closes the
+connection without a reply and logs a warning at most once in ten seconds; a
+connection that closes before sending a byte is dropped quietly, as a plain
+TCP health check does that. Bytes that arrive in the same read as the end of
+the header are the start of the paste and go into the read loop ahead of the
+socket. The size cap counts the paste without the header, and the total
+deadline still counts from the accept. A peer outside `trusted_proxies` is
+never parsed: a header it sends is the first line of its paste. With the
+option off, no byte is read as a header.
+
+Every address in `trusted_proxies` is believed about who the client is, so
+the list should hold only the proxy. scrip cannot tell the proxy from a relay
+on a listed address that writes no header, such as sslh, stunnel, a Tor onion
+service or an SSH tunnel; a client behind one writes a header of its own and
+chooses its address, and whose network gets banned. The option is for hosts
+where everything that can reach the TCP port from a listed address writes the
+header. With the default list, that is everything on the host.
+
 ## Storage
 
 SQLite in WAL mode, `synchronous=FULL`, `auto_vacuum=INCREMENTAL`,
@@ -195,7 +238,9 @@ is ineffective. IPv6 sources also share a budget per /48 at
 count, and auto-ban threshold. A routed /48 contains 65,536 /64s, which would
 each receive a separate allowance without the aggregate limit.
 
-For HTTP, the source is `client_ip`. It reads `X-Forwarded-For` only when the
+For TCP, the source is the peer, or with `tcp_proxy_protocol` the address in
+the PROXY protocol header from a trusted peer (see "Wire protocol"). For
+HTTP, the source is `client_ip`. It reads `X-Forwarded-For` only when the
 peer lies in a network listed in `trusted_proxies` (by default `127.0.0.0/8`
 and `::1/128`), and then walks the entries from the right: the last header line
 first, and the last entry of a line first. Every entry inside a trusted network
@@ -225,7 +270,9 @@ proxy: if it sends no forwarded header, its own address is the source.
 ## Banlist
 
 Rows live in the `ban` table and are matched by CIDR containment, checked at
-accept time before a single byte is read from the client. A linear scan is fine
+accept time before a single byte is read from the client. The one exception
+is a PROXY protocol header from a trusted peer, which is read first because
+the ban applies to the address in it. A linear scan is fine
 to about 10k rows; a prefix trie is the upgrade past that. The daemon re-reads
 the table every `ban_reload_secs`, so bans apply without a restart.
 
@@ -325,7 +372,7 @@ it.
 | API contract | the router on an ephemeral port: status codes, content types, CSP and nosniff on every response, the slug gate, 413 on oversize bodies |
 | end-to-end | the release binary as a child process, driven over real sockets, including misbehaving clients, SIGTERM mid-connection, and every startup failure mode |
 | security | traversal and injection slugs, ban enforcement timing, rate limits per /32 and per /64, slowloris, and an assertion that paste bytes never reach a `text/html` body |
-| fuzz | cargo-fuzz over the read loop, slug routing, the TOML loader, duration parsing, X-Forwarded-For, and the multipart parser |
+| fuzz | cargo-fuzz over the read loop, slug routing, the TOML loader, duration parsing, X-Forwarded-For, the PROXY protocol parser, and the multipart parser |
 | load | the release binary under 500 concurrent pastes and 1000 HTTP reads, asserting p99 and RSS |
 | soak | ten minutes of mixed load, asserting no fd or RSS growth and a clean SIGTERM |
 

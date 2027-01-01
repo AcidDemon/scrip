@@ -9,6 +9,16 @@ db_path = "/var/lib/scrip/scrip.db"
 # control: anyone inside a listed network can name any client address.
 #trusted_proxies = ["127.0.0.0/8", "::1/128"]
 
+# When on, a TCP connection from an address in trusted_proxies must start
+# with a PROXY protocol header (HAProxy send-proxy-v2, nginx stream
+# proxy_protocol on), and the address in it counts as the client. Every
+# listed address is then believed about who the client is, so list only the
+# proxy. Turn it on only when everything that can reach the TCP port from a
+# listed address writes the header: behind sslh, stunnel, a Tor onion service
+# or an SSH tunnel that does not, a client can pick its own address. With the
+# default list, that is anything on this host. See deploy/README.md.
+#tcp_proxy_protocol = false
+
 # Changing these means mirroring the ports into scrip.service's SocketBindAllow
 # lines. A mismatch is a bind failure, and Restart=on-failure with
 # StartLimitIntervalSec=0 turns that into an endless crash loop.
