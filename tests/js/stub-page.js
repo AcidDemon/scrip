@@ -5,12 +5,30 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const SOURCE = fs.readFileSync(path.join(__dirname, "../../assets/view.js"), "utf8");
+const ANSI = fs.readFileSync(path.join(__dirname, "../../assets/ansi.js"), "utf8");
 
-function stubElement() {
+// Elements below `el` that carry every class of a ".a.b" selector.
+function find(el, selector) {
+  const want = selector.split(".").filter(Boolean);
+  const found = [];
+  const walk = (node) => {
+    for (const child of node.children || []) {
+      if (child.classList && want.every((c) => child.classList.contains(c))) found.push(child);
+      walk(child);
+    }
+  };
+  walk(el);
+  return found;
+}
+
+function stubElement(tag = "div") {
   const classes = new Set();
   const listeners = {};
+  const children = [];
   let text = "";
-  return {
+  const el = {
+    tagName: tag.toUpperCase(),
+    children,
     style: {},
     dataset: {},
     classList: {
@@ -36,38 +54,80 @@ function stubElement() {
     addEventListener(type, fn) {
       (listeners[type] ||= []).push(fn);
     },
+    dispatch(type) {
+      for (const fn of listeners[type] || []) fn({ preventDefault() {} });
+    },
     // Like HTMLElement.click(): runs the click listeners, hidden or not.
     click() {
-      for (const fn of listeners.click || []) fn({ preventDefault() {} });
+      el.dispatch("click");
     },
-    appendChild() {},
-    querySelector: () => null,
-    querySelectorAll: () => [],
+    appendChild(child) {
+      if (child && child.isFragment) children.push(...child.children.splice(0));
+      else children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const i = children.indexOf(child);
+      if (i >= 0) children.splice(i, 1);
+      return child;
+    },
+    querySelector: (selector) => find(el, selector)[0] || null,
+    querySelectorAll: (selector) => find(el, selector),
+    scrollIntoView() {},
     get innerHTML() {
       return text;
     },
     set innerHTML(v) {
+      children.length = 0;
       text = v;
     },
     get textContent() {
-      return text;
+      return children.length ? children.map((c) => c.textContent).join("") : text;
     },
     set textContent(v) {
-      text = v;
+      children.length = 0;
+      text = String(v);
     },
     disabled: false,
     hidden: false,
     value: "",
   };
+  return el;
 }
 
-// Opens /abc<search> with localStorage holding `saved` and the local clock
-// at localMs; the fetch of the paste answers 200 with `body` and `headers`.
-async function openPaste({ body, headers = {}, search = "", saved = {}, localMs = Date.now() }) {
+// Opens /abc<search><hash> with localStorage holding `saved` and the local
+// clock at localMs; the fetch of the paste answers 200 with `body` and
+// `headers`. ansi.js loads before view.js, as in view.html, unless `ansi`
+// is false. `copied` collects what the copy button writes, `downloads` the
+// blobs the download button saves, `highlighted` the text highlight.js got.
+async function openPaste({
+  body,
+  headers = {},
+  search = "",
+  hash = "",
+  saved = {},
+  localMs = Date.now(),
+  ansi = true,
+}) {
   const elements = {};
-  const element = (id) => (elements[id] ||= stubElement());
+  const element = (id) => {
+    if (!elements[id]) {
+      elements[id] = stubElement(id === "c" ? "code" : "span");
+      if (id === "defaultTheme") elements[id].href = "/assets/0123456789abcdef/theme-github-dark.css";
+      if (id === "copy") {
+        const label = stubElement("span");
+        label.className = "lbl";
+        label.textContent = "copy";
+        elements[id].appendChild(label);
+      }
+    }
+    return elements[id];
+  };
   const storage = new Map(Object.entries(saved));
   const keydown = [];
+  const copied = [];
+  const downloads = [];
+  const highlighted = [];
   class LocalDate extends Date {
     static now() {
       return localMs;
@@ -76,26 +136,53 @@ async function openPaste({ body, headers = {}, search = "", saved = {}, localMs 
   const context = {
     document: {
       getElementById: element,
-      createElement: stubElement,
+      createElement: (tag) => stubElement(tag),
+      createDocumentFragment() {
+        const frag = stubElement("#fragment");
+        frag.isFragment = true;
+        return frag;
+      },
+      createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
       addEventListener(type, fn) {
         if (type === "keydown") keydown.push(fn);
       },
       head: { appendChild() {} },
-      body: { style: {}, appendChild() {}, removeChild() {} },
+      body: stubElement("body"),
     },
     window: {
       matchMedia: () => ({ matches: false }),
       addEventListener() {},
       open() {},
-      isSecureContext: false,
+      isSecureContext: true,
+    },
+    navigator: {
+      clipboard: {
+        writeText(text) {
+          copied.push(text);
+          return Promise.resolve();
+        },
+      },
+    },
+    hljs: {
+      getLanguage: () => null,
+      highlightElement(el) {
+        highlighted.push(el.textContent);
+        el.classList.add("hljs");
+      },
+    },
+    URL: {
+      createObjectURL(blob) {
+        downloads.push(blob);
+        return "blob:stub";
+      },
+      revokeObjectURL() {},
     },
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
     },
-    location: { pathname: "/abc", search, hash: "" },
+    location: { pathname: "/abc", search, hash },
     history: { replaceState() {} },
-    navigator: {},
     URLSearchParams,
     Blob,
     Date: LocalDate,
@@ -110,13 +197,14 @@ async function openPaste({ body, headers = {}, search = "", saved = {}, localMs 
     setTimeout,
   };
   vm.createContext(context);
+  if (ansi) vm.runInContext(ANSI, context);
   vm.runInContext(SOURCE, context);
   await new Promise((resolve) => setImmediate(resolve));
   // A key pressed on the page itself, not in a form control.
   const press = (key) => {
     for (const fn of keydown) fn({ key, target: { tagName: "BODY" }, preventDefault() {} });
   };
-  return { elements, storage, press };
+  return { elements, storage, press, copied, downloads, highlighted, body: context.document.body };
 }
 
 module.exports = { openPaste };

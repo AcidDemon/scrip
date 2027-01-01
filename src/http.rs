@@ -48,6 +48,7 @@ const LANDING_JS: &str = include_str!("../assets/landing.js");
 const LANDING_CSS: &str = include_str!("../assets/landing.css");
 const VIEW_CSS: &str = include_str!("../assets/view.css");
 const LOG_JS: &str = include_str!("../assets/log.js");
+const ANSI_JS: &str = include_str!("../assets/ansi.js");
 
 /// How far a request body may run past max_paste_bytes.
 pub const ENVELOPE_ALLOWANCE: usize = 4096;
@@ -514,7 +515,7 @@ async fn landing(State(ctx): State<Arc<Ctx>>) -> Response {
 }
 
 /// Checks bans on first-party assets. Asset requests do not spend read
-/// tokens: a viewer can fetch up to seven, which would quickly exhaust the
+/// tokens: a viewer can fetch up to eight, which would quickly exhaust the
 /// allowance for readers behind one NAT.
 async fn asset(Path(file): Path<String>, headers: HeaderMap, _gate: BanGate) -> Response {
     match file.as_str() {
@@ -523,6 +524,7 @@ async fn asset(Path(file): Path<String>, headers: HeaderMap, _gate: BanGate) -> 
         "landing.js" => mutable_asset_response(JS, LANDING_JS, &headers),
         "landing.css" => mutable_asset_response(CSS, LANDING_CSS, &headers),
         "log.js" => mutable_asset_response(JS, LOG_JS, &headers),
+        "ansi.js" => mutable_asset_response(JS, ANSI_JS, &headers),
         _ => text(StatusCode::NOT_FOUND, "not found\n".into()),
     }
 }
