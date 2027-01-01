@@ -71,6 +71,15 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<
     Ok(false)
 }
 
+/// Every open runs the migrations, the CLI's too while the server is
+/// writing. A deferred transaction reads first and upgrades later, and
+/// SQLite refuses that upgrade at once ("database is locked", no busy wait)
+/// if another connection committed in between. Taking the write lock up
+/// front waits out the server's commits under the busy timeout instead.
+fn migration_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS paste (
   slug       TEXT    PRIMARY KEY,
@@ -159,7 +168,7 @@ impl Store {
     /// one transaction so a crash mid-way never leaves the column present
     /// with no backfill attempted at all.
     fn migrate_source_key(conn: &mut Connection) -> rusqlite::Result<()> {
-        let tx = conn.transaction()?;
+        let tx = migration_tx(conn)?;
         if !has_column(&tx, "paste", "source_key")? {
             tx.execute_batch("ALTER TABLE paste ADD COLUMN source_key TEXT;")?;
         }
@@ -210,7 +219,7 @@ impl Store {
     /// row no longer parses as a mapped v6 net, and the ::/64 delete matches
     /// nothing the second time.
     fn migrate_mapped_bans(conn: &mut Connection) -> rusqlite::Result<()> {
-        let tx = conn.transaction()?;
+        let tx = migration_tx(conn)?;
         let rows: Vec<BanRow> = {
             let mut stmt = tx.prepare("SELECT cidr, reason, until FROM ban")?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -239,7 +248,7 @@ impl Store {
     /// keep burn = 0, a NULL token hash, which no presented token can ever
     /// match, and ended = 0 (EOF).
     fn migrate_paste_options(conn: &mut Connection) -> rusqlite::Result<()> {
-        let tx = conn.transaction()?;
+        let tx = migration_tx(conn)?;
         if !has_column(&tx, "paste", "burn")? {
             tx.execute_batch("ALTER TABLE paste ADD COLUMN burn INTEGER NOT NULL DEFAULT 0;")?;
         }
@@ -929,6 +938,41 @@ mod tests {
         // busy=0 path: an idle db checkpoints and scrub succeeds
         s.scrub()
             .expect("scrub must succeed once the reader is gone");
+    }
+
+    #[test]
+    fn open_survives_commits_beside_it() {
+        // A CLI verb opening the store while the server commits pastes one
+        // after another: no open may fail with "database is locked".
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        drop(Store::open(&path).unwrap());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let conn = Connection::open(&path).unwrap();
+                conn.pragma_update(None, "synchronous", "OFF").unwrap();
+                let mut n = 0i64;
+                while !stop.load(Ordering::Relaxed) {
+                    conn.execute(
+                        "INSERT INTO paste (slug, body, size, created_at, expires_at)
+                         VALUES (?1, x'61', 1, 1, 2)",
+                        params![format!("p{n}")],
+                    )
+                    .unwrap();
+                    n += 1;
+                    std::thread::sleep(std::time::Duration::from_micros(300));
+                }
+                n
+            })
+        };
+        let opened: Vec<_> = (0..200).map(|_| Store::open(&path).map(drop)).collect();
+        stop.store(true, Ordering::Relaxed);
+        assert!(server.join().unwrap() > 0);
+        for r in opened {
+            r.expect("open must wait for the server's commits");
+        }
     }
 
     #[test]
