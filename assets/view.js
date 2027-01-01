@@ -275,6 +275,12 @@
   }
 
   function doCopy() {
+    // The paste picks its own colours, so it can draw text in the colour
+    // of its background. In plain text everything copy takes can be read.
+    if (colours) {
+      colours = false;
+      render();
+    }
     writeClipboard(shown)
       .then(function () { flash("done", "copied"); })
       .catch(function () { flash("failed", "select and copy"); });

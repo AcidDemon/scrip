@@ -116,7 +116,9 @@ A paste with ANSI escape sequences, such as the colour codes that `cargo`,
 `ls --color=always` and many test runners print, opens in colour with
 highlighting off. The colours button in the bar, or `c`, switches to plain
 text, highlighted like any other paste. The sequences never show: copy gives
-the text without them, while raw and download keep the exact bytes. Cursor
+the text without them, while raw and download keep the exact bytes. Copy
+switches to plain text before it copies, so a paste cannot hide part of what
+you copy by drawing it in the colour of its background. Cursor
 movement, window titles and other sequences that set no colour are removed and
 do nothing, so a progress bar that redraws its line shows every step side by
 side. Colours stop where highlighting does, past 128 Ki characters or 20,000

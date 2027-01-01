@@ -100,6 +100,7 @@ function stubElement(tag = "div") {
 // `headers`. ansi.js loads before view.js, as in view.html, unless `ansi`
 // is false. `copied` collects what the copy button writes, `downloads` the
 // blobs the download button saves, `highlighted` the text highlight.js got.
+// With copyFails the clipboard refuses every write and `copied` stays empty.
 async function openPaste({
   body,
   headers = {},
@@ -108,6 +109,7 @@ async function openPaste({
   saved = {},
   localMs = Date.now(),
   ansi = true,
+  copyFails = false,
 }) {
   const elements = {};
   const element = (id) => {
@@ -158,6 +160,7 @@ async function openPaste({
     navigator: {
       clipboard: {
         writeText(text) {
+          if (copyFails) return Promise.reject(new Error("NotAllowedError"));
           copied.push(text);
           return Promise.resolve();
         },

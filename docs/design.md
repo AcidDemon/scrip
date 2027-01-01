@@ -383,6 +383,13 @@ the text shows without its sequences, the way any large paste does. Rendering
 on the server is still not done: the server neither highlights nor colours,
 and `/raw` keeps the exact bytes, sequences included.
 
+The colours come from the paste, so a paste can draw text in the colour of its
+background, such as black on black or the exact background of a theme, and
+the reader does not see it. Copy therefore switches to plain text before it
+writes to the clipboard. Plain text takes its colours from the theme and the
+highlighter and none from the paste, so everything copy puts on the clipboard
+is on the page to read, also when the write fails.
+
 One constraint for the future: if this origin ever gains cookies or auth,
 pastes have to move to a separate origin first.
 
