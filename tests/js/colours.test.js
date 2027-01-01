@@ -107,6 +107,25 @@ test("a paste with escape sequences opens in colour, one row per line", async ()
   assert.deepEqual(page.highlighted, [], "highlighting is off in colour");
 });
 
+test("grey text on a black background stays grey", async () => {
+  const body = `${E}[90;40mgrey${E}[0m ${E}[30;40mblack${E}[0m ${E}[90;41mred${E}[0m ${E}[30;100;7minverse${E}[0m\n`;
+  const page = await openPaste({ body });
+  assert.deepEqual(colourRows(page), [
+    [
+      "grey black red inverse",
+      [
+        ["grey", "ansi-fg-8 ansi-bg-0", ""],
+        [" ", "", ""],
+        ["black", "ansi-fg-black ansi-bg-0", ""],
+        [" ", "", ""],
+        ["red", "ansi-fg-black ansi-bg-1", ""],
+        [" ", "", ""],
+        ["inverse", "ansi-fg-8 ansi-bg-0", ""],
+      ],
+    ],
+  ]);
+});
+
 test("no escape byte reaches the page, the clipboard or the status bar", async () => {
   const page = await openPaste({ body: CARGO });
   assert.equal(rows(page).length, 11);

@@ -373,8 +373,9 @@ of a line. The 16 base colours are classes in `view.css`, one palette for the
 light themes and one for the dark, and the backgrounds have colours of their
 own. A background also sets the colour of the text on it, white or black,
 whichever reads better, and black or white text on a background is drawn in
-pure black or white. `tests/js/palette.test.js` checks the contrast in every
-theme. The rest of the 256-colour table and true colour are set through
+pure black or white. Grey text on black keeps its grey, which reads there.
+`tests/js/palette.test.js` checks the contrast in every theme. The rest of
+the 256-colour table and true colour are set through
 `element.style` from three integers the parser computed; the CSP allows that,
 while it forbids a `style` attribute in markup.
 No text from a paste becomes part of a class name or a colour. Colours are

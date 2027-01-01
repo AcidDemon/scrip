@@ -204,8 +204,9 @@ body.light #c .ansi-fg-15 { color: #7f8892; }
 body.light #c .ansi-fg-rev { color: #ffffff; }
 body.light #c .ansi-bg-rev { background-color: #24292e; }
 /* Black and white text on one of the 16 backgrounds, in every theme:
-   view.js sets these in place of ansi-fg-0, 7, 8 and 15 there. Black on
-   red, green and yellow and white on red and blue, which ls uses for
+   view.js sets these in place of ansi-fg-0, 7, 8 and 15 there, but not
+   for grey (8) on black, which keeps its grey. Grey on black, and black
+   on red, green and yellow and white on red and blue, which ls uses for
    special files, read at 3:1 or more. */
 #c .ansi-fg-black, body.light #c .ansi-fg-black { color: #000000; }
 #c .ansi-fg-white, body.light #c .ansi-fg-white { color: #ffffff; }
