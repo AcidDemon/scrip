@@ -6,5 +6,6 @@ pub mod intake;
 pub mod multipart;
 pub mod policy;
 pub mod protocol;
+pub mod proxy_protocol;
 pub mod slug;
 pub mod store;

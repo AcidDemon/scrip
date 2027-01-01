@@ -1,7 +1,10 @@
+use std::net::IpAddr;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::{timeout_at, Instant};
+
+use crate::proxy_protocol::{self, Parsed};
 
 /// Why a read stopped. A netcat that never closes its write side also ends
 /// on the idle timeout, so a timeout means the paste may be incomplete, not
@@ -67,6 +70,59 @@ pub async fn read_paste<R: AsyncRead + Unpin>(
         Ok(ReadOutcome::Empty)
     } else {
         Ok(ReadOutcome::Complete(data, ended))
+    }
+}
+
+/// How reading a PROXY protocol header ended.
+#[derive(Debug, PartialEq)]
+pub enum ProxyRead {
+    /// A whole header. `source` is what it names, if anything; `rest` is
+    /// what arrived after it and belongs to the paste.
+    Header {
+        source: Option<IpAddr>,
+        rest: Vec<u8>,
+    },
+    /// The connection closed before sending a byte.
+    Closed,
+    /// No header arrived within the limit.
+    TimedOut,
+    /// The connection closed part way into a header.
+    Truncated,
+    /// What arrived is not a header.
+    Invalid,
+}
+
+/// Reads until `buf` holds a whole PROXY protocol header, within `limit`.
+/// The parser answers "need more" only under `proxy_protocol::MAX_LEN`
+/// bytes, so the buffer never grows past that plus one read.
+pub async fn read_proxy_header<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    limit: Duration,
+) -> std::io::Result<ProxyRead> {
+    let deadline = Instant::now() + limit;
+    let mut data = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match timeout_at(deadline, stream.read(&mut buf)).await {
+            Err(_) => return Ok(ProxyRead::TimedOut),
+            Ok(r) => r?,
+        };
+        if n == 0 {
+            return Ok(if data.is_empty() {
+                ProxyRead::Closed
+            } else {
+                ProxyRead::Truncated
+            });
+        }
+        data.extend_from_slice(&buf[..n]);
+        match proxy_protocol::parse(&data) {
+            Parsed::Header { len, source } => {
+                data.drain(..len);
+                return Ok(ProxyRead::Header { source, rest: data });
+            }
+            Parsed::NeedMore => {}
+            Parsed::Invalid => return Ok(ProxyRead::Invalid),
+        }
     }
 }
 
@@ -328,7 +384,142 @@ mod tests {
         }
     }
 
+    const V1: &[u8] = b"PROXY TCP4 203.0.113.7 192.0.2.10 40000 9999\r\n";
+
+    fn header(source: &str, rest: &[u8]) -> ProxyRead {
+        ProxyRead::Header {
+            source: Some(source.parse().unwrap()),
+            rest: rest.to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_header_keeps_what_follows_it() {
+        let (mut w, mut r) = tokio::io::duplex(1024);
+        let mut sent = V1.to_vec();
+        sent.extend_from_slice(b"first line\nsecond");
+        w.write_all(&sent).await.unwrap();
+        let out = read_proxy_header(&mut r, LONG).await.unwrap();
+        assert_eq!(out, header("203.0.113.7", b"first line\nsecond"));
+    }
+
+    #[tokio::test]
+    async fn proxy_header_across_many_reads() {
+        let (mut w, mut r) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            for b in V1 {
+                w.write_all(&[*b]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            w.write_all(b"x").await.unwrap();
+            w
+        });
+        let out = read_proxy_header(&mut r, LONG).await.unwrap();
+        // whatever the split, nothing after the header is lost: the paste
+        // byte is either in `rest` or still on the stream
+        let _w = writer.await.unwrap();
+        let ProxyRead::Header { source, mut rest } = out else {
+            panic!("{out:?}");
+        };
+        assert_eq!(source, Some("203.0.113.7".parse().unwrap()));
+        if rest.is_empty() {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b).await.unwrap();
+            rest.push(b[0]);
+        }
+        assert_eq!(rest, b"x");
+    }
+
+    #[tokio::test]
+    async fn proxy_header_endings() {
+        let (w, mut r) = tokio::io::duplex(64);
+        drop(w);
+        assert_eq!(
+            read_proxy_header(&mut r, LONG).await.unwrap(),
+            ProxyRead::Closed
+        );
+
+        let (mut w, mut r) = tokio::io::duplex(64);
+        w.write_all(&V1[..20]).await.unwrap();
+        drop(w);
+        assert_eq!(
+            read_proxy_header(&mut r, LONG).await.unwrap(),
+            ProxyRead::Truncated
+        );
+
+        let (mut w, mut r) = tokio::io::duplex(64);
+        w.write_all(b"hello\n").await.unwrap();
+        assert_eq!(
+            read_proxy_header(&mut r, LONG).await.unwrap(),
+            ProxyRead::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_header_times_out_half_way() {
+        let (mut w, mut r) = tokio::io::duplex(64);
+        w.write_all(&V1[..20]).await.unwrap();
+        let start = std::time::Instant::now();
+        let out = read_proxy_header(&mut r, Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(out, ProxyRead::TimedOut);
+        assert!(start.elapsed() >= Duration::from_millis(150));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(w);
+    }
+
     proptest! {
+        /// A header and a paste, split at any points: the header is found
+        /// and the paste comes out whole from `rest` plus the stream.
+        #[test]
+        fn proxy_header_then_paste_in_any_chunking(
+            paste in proptest::collection::vec(any::<u8>(), 0..20_000),
+            v2 in any::<bool>(),
+            cut_points in proptest::collection::vec(any::<prop::sample::Index>(), 0..16),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut data = if v2 {
+                    b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c\
+                      \xcb\x00\x71\x07\xc0\x00\x02\x0a\x9c\x40\x27\x0f"
+                        .to_vec()
+                } else {
+                    V1.to_vec()
+                };
+                data.extend_from_slice(&paste);
+                let mut cuts: Vec<usize> = cut_points.iter().map(|i| i.index(data.len())).collect();
+                cuts.push(0);
+                cuts.push(data.len());
+                cuts.sort_unstable();
+                cuts.dedup();
+                let chunks: Vec<Vec<u8>> = cuts.windows(2).map(|p| data[p[0]..p[1]].to_vec()).collect();
+                let (mut w, mut r) = tokio::io::duplex(1024);
+                let writer = tokio::spawn(async move {
+                    for c in chunks {
+                        w.write_all(&c).await.unwrap();
+                    }
+                });
+                let out = read_proxy_header(&mut r, LONG).await.unwrap();
+                let ProxyRead::Header { source, rest } = out else {
+                    panic!("{out:?}");
+                };
+                assert_eq!(source, Some("203.0.113.7".parse().unwrap()));
+                let got = read_paste(&mut (&rest[..]).chain(&mut r), 20_000, LONG, LONG)
+                    .await
+                    .unwrap();
+                writer.await.unwrap();
+                if paste.is_empty() {
+                    assert_eq!(got, ReadOutcome::Empty);
+                } else {
+                    assert_eq!(got, ReadOutcome::Complete(paste, EndReason::Eof));
+                }
+            });
+        }
+
         #[test]
         fn a_leading_line_disarms_the_probe_gate(
             body in proptest::collection::vec(any::<u8>(), 0..512),

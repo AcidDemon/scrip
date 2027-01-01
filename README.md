@@ -237,6 +237,7 @@ lives at `/etc/scrip/scrip.toml` unless `--config` says otherwise.
 | `public_tcp_port` | unset | TCP port the landing page shows when a NAT or load balancer maps another port to `listen_tcp` |
 | `db_path` | `scrip.db` | SQLite file |
 | `trusted_proxies` | `["127.0.0.0/8", "::1/128"]` | networks, in CIDR form, whose `X-Forwarded-For` is believed; empty believes nobody, and a /0 is refused |
+| `tcp_proxy_protocol` | `false` | a TCP connection from a peer in `trusted_proxies` must start with a PROXY protocol header, version 1 or 2, and the address in it is the source. Every address in `trusted_proxies` is then believed about who the client is, so list only the proxy. Turn it on only when everything that can reach the TCP port from a listed address writes the header: behind sslh, stunnel, a Tor onion service or an SSH tunnel that does not, a client can pick its own address, and with the default list that is anything on the host. See [the PROXY protocol](deploy/README.md#proxy-protocol-on-the-tcp-port) |
 | `max_paste_bytes` | `524288` | size cap per paste |
 | `quota_bytes` | `1073741824` | total store cap, evicts expired and half-aged pastes before refusing |
 | `retention_days` | `30` | age at which a paste is deleted |
