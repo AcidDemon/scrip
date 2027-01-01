@@ -250,7 +250,12 @@ GET  /raw/<slug>    text/plain; charset=utf-8, plus X-Scrip-Expires with the
                     deadline when a timeout ended the TCP upload; HEAD sends
                     none of them
 POST /              body is the paste, or the file of a multipart/form-data
-                    upload; returns the URL and X-Delete-Token
+                    upload; returns the URL and X-Delete-Token. When Accept
+                    names application/json, it returns status 200,
+                    Content-Type: application/json, Cache-Control: no-store
+                    and one line:
+                    {"url":...,"raw_url":...,"delete_token":...,"expires_at":...}
+                    with expires_at in Unix seconds; errors stay plain text
 DELETE /<slug>      X-Delete-Token authorizes; a wrong token is a 404
 GET  /assets/*      embedded static files, ban-checked but not rate-limited
 GET  /healthz       200, no body

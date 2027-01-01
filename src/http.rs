@@ -273,6 +273,42 @@ fn text(status: StatusCode, body: String) -> Response {
         .unwrap()
 }
 
+/// Whether any `Accept` line names `application/json` as one of its media
+/// types. Parameters and surrounding spaces are ignored; wildcards do not
+/// count, so curl's default `*/*` still gets the plain reply.
+fn accepts_json(headers: &HeaderMap) -> bool {
+    headers.get_all(header::ACCEPT).iter().any(|value| {
+        std::str::from_utf8(value.as_bytes()).is_ok_and(|line| {
+            line.split(',').any(|entry| {
+                entry
+                    .split(';')
+                    .next()
+                    .unwrap_or(entry)
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            })
+        })
+    })
+}
+
+/// Escape a string for a JSON value. Only quotes, backslashes and bytes
+/// below 0x20 change; everything else passes through as UTF-8.
+fn json_string(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Vendored files under their content tag: safe to cache forever.
 fn asset_response(mime: &'static str, body: &'static str) -> Response {
     Response::builder()
@@ -805,13 +841,36 @@ async fn create(
     .await
     {
         StoreOutcome::Stored {
-            slug, delete_token, ..
-        } => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .header("x-delete-token", delete_token)
-            .body(Body::from(format!("{}/{}\n", ctx.config.base_url, slug)))
-            .unwrap(),
+            slug,
+            delete_token,
+            expires_at,
+        } => {
+            let url = format!("{}/{}", ctx.config.base_url, slug);
+            if accepts_json(&headers) {
+                let raw_url = format!("{}/raw/{}", ctx.config.base_url, slug);
+                let body = format!(
+                    "{{\"url\":\"{}\",\"raw_url\":\"{}\",\"delete_token\":\"{}\",\"expires_at\":{}}}\n",
+                    json_string(&url),
+                    json_string(&raw_url),
+                    json_string(&delete_token),
+                    expires_at
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("x-delete-token", delete_token)
+                    .body(Body::from(body))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .header("x-delete-token", delete_token)
+                    .body(Body::from(format!("{url}\n")))
+                    .unwrap()
+            }
+        }
         StoreOutcome::QuotaFull => text(StatusCode::INSUFFICIENT_STORAGE, "storage full\n".into()),
         StoreOutcome::SourceCapped => text(StatusCode::TOO_MANY_REQUESTS, SOURCE_CAPPED_MSG.into()),
         StoreOutcome::Error => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
@@ -879,6 +938,20 @@ mod tests {
         assert!(!valid_slug("a b"));
         assert!(!valid_slug("a\0b"));
         assert!(!valid_slug("a'or'1"));
+    }
+
+    #[test]
+    fn json_string_escapes_specials_and_controls() {
+        assert_eq!(json_string(""), "");
+        assert_eq!(json_string("\"quoted\""), "\\\"quoted\\\"");
+        assert_eq!(json_string("a\\b"), "a\\\\b");
+        assert_eq!(json_string("line\nbreak"), "line\\u000Abreak");
+        assert_eq!(json_string("tab\there"), "tab\\u0009here");
+        assert_eq!(json_string("nul\0byte"), "nul\\u0000byte");
+        assert_eq!(json_string("héllo, 世界 🌍"), "héllo, 世界 🌍");
+        let controls: String = (0u8..0x20).map(char::from).collect();
+        let escaped: String = (0u8..0x20).map(|b| format!("\\u00{b:02X}")).collect();
+        assert_eq!(json_string(&controls), escaped);
     }
 
     proptest::proptest! {
