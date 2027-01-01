@@ -150,9 +150,10 @@ delete: curl -X DELETE -H 'X-Delete-Token: <token>' 'https://paste.example.com/a
 The first line is the bare URL as before. The instance has to switch this
 setting on. Scripts that read the TCP reply as one line break when it is on,
 and the TCP port is not encrypted, so anyone who can read the reply on the
-wire can delete the paste. While the setting is on, `base_url` must hold only
-URL-safe characters (letters, digits, `.`, `-`, `_`, `~` and `/`); startup
-refuses anything else.
+wire can delete the paste. While the setting is on, `base_url` must be safe to
+put in a single-quoted shell word: the host takes letters, digits, `.` and `-`,
+the optional port takes digits, and the path takes letters, digits, `.`, `-`,
+`_`, `~` and `/`. Startup refuses anything else.
 
 ## Encryption at rest
 
