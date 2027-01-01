@@ -309,9 +309,32 @@
   // files or newline-heavy pastes. Raise these limits or use a worker if needed.
   var MAX_HL_CHARS = 128 * 1024;
   var MAX_HL_LINES = 20000;
+  // Above the highlight limits each line still gets a plain element, for the
+  // numbers and #L links. Each costs about 40 µs in Chromium to build, style
+  // and lay out, which keeps this many under a second; past it the paste
+  // stays one block of text.
+  var MAX_NUMBERED_LINES = 25000;
 
   function tooBigToHighlight(t) {
     return t.length > MAX_HL_CHARS || t.split("\n").length > MAX_HL_LINES;
+  }
+
+  // The same blocks wrapLines makes, built from the text rather than from
+  // highlighter markup, so no paste byte is parsed as HTML.
+  function plainLines(lines) {
+    var frag = document.createDocumentFragment();
+    lines.forEach(function (line) {
+      var el = document.createElement("span");
+      el.className = "line";
+      // A CRLF paste leaves "\r" at the end of each line. Chromium draws
+      // "\r" and "\f" as nothing, so a block holding only those is zero
+      // pixels tall; a newline keeps it one row, as for an empty line.
+      var text = line.replace(/\r+$/, "");
+      el.textContent = /^[\f\r]*$/.test(text) ? text + "\n" : text;
+      frag.appendChild(el);
+    });
+    c.textContent = "";
+    c.appendChild(frag);
   }
 
   function humanBytes(n) {
@@ -328,30 +351,37 @@
     highlighted = false;
     // Trailing newline trimmed first, or the count is one ahead of the rows
     // wrapLines renders.
-    var lineCount = raw.replace(/\n$/, "").split("\n").length;
-    var parts = [humanBytes(new Blob([raw]).size), lineCount + " lines"];
-    if (tooBigToHighlight(raw)) {
+    var lines = raw.replace(/\n$/, "").split("\n");
+    var parts = [humanBytes(new Blob([raw]).size), lines.length + " lines"];
+    if (lines.length > MAX_NUMBERED_LINES) {
       c.className = "hljs";
-      parts.push("highlighting off, large paste");
+      parts.push("highlighting and line numbers off, over " + MAX_NUMBERED_LINES + " lines");
       linesBtn.hidden = true;
       langPick.hidden = true;
       facts.textContent = parts.join(" · ");
       return;
     }
-    if (lang === "plain") {
-      c.className = "hljs"; // theme colours, no tokenizer pass
-      langPick.value = "plain";
+    if (tooBigToHighlight(raw)) {
+      c.className = "hljs";
+      parts.push("highlighting off, large paste");
+      langPick.hidden = true;
+      plainLines(lines);
     } else {
-      if (lang && hljs.getLanguage(lang)) { c.className = "language-" + lang; }
-      hljs.highlightElement(c);
-      var m = /language-(\S+)/.exec(c.className);
-      var detected = m ? m[1] : "plain";
-      langPick.value = LANGS.indexOf(detected) >= 0 ? detected : "plain";
+      if (lang === "plain") {
+        c.className = "hljs"; // theme colours, no tokenizer pass
+        langPick.value = "plain";
+      } else {
+        if (lang && hljs.getLanguage(lang)) { c.className = "language-" + lang; }
+        hljs.highlightElement(c);
+        var m = /language-(\S+)/.exec(c.className);
+        var detected = m ? m[1] : "plain";
+        langPick.value = LANGS.indexOf(detected) >= 0 ? detected : "plain";
+      }
+      wrapLines();
+      highlighted = true;
     }
-    wrapLines();
     applyLines();
     applyWrap();
-    highlighted = true;
     facts.textContent = parts.join(" · ");
     paint(parseHash());
   }
@@ -375,7 +405,7 @@
       raw = t;
       render();
       wireAnchors();
-      if (highlighted) { selectLines(parseHash(), true); }
+      if (c.querySelector(".line")) { selectLines(parseHash(), true); }
     })
     .catch(function () { c.textContent = "paste not found"; });
 })();
