@@ -823,6 +823,7 @@ fn paste_options_migration_upgrades_an_old_db() {
 fn ended_migration_upgrades_a_v0_2_2_db() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.db");
+    let exp = far();
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
@@ -843,7 +844,7 @@ fn ended_migration_upgrades_a_v0_2_2_db() {
             "INSERT INTO paste (slug, body, size, created_at, expires_at, source_ip, source_key, burn)
              VALUES ('oldplain', x'61', 1, 1, ?1, '::1', '::1', 0),
                     ('oldburn0', x'62', 1, 1, ?1, '::1', '::1', 1)",
-            [far()],
+            [exp],
         )
         .unwrap();
     }
@@ -852,14 +853,16 @@ fn ended_migration_upgrades_a_v0_2_2_db() {
         s.get_stored("oldplain").unwrap().unwrap(),
         StoredPaste {
             body: b"a".to_vec(),
-            ended: EndReason::Eof
+            ended: EndReason::Eof,
+            expires_at: exp
         }
     );
     assert_eq!(
         s.claim_burn_stored("oldburn0").unwrap().unwrap(),
         StoredPaste {
             body: b"b".to_vec(),
-            ended: EndReason::Eof
+            ended: EndReason::Eof,
+            expires_at: exp
         }
     );
     s.insert_paste_opts(NewPaste {
@@ -879,18 +882,21 @@ fn ended_migration_upgrades_a_v0_2_2_db() {
     );
 }
 
-/// Both read paths hand back the end reason the row was stored with, and
-/// the body-only wrappers still return the same bytes.
+/// Both read paths hand back the end reason and the expiry the row was
+/// stored with, and the body-only wrappers still return the same bytes.
+/// Each row expires at another second, so a mix-up between rows shows.
 #[test]
 fn stored_paste_carries_the_end_reason() {
     let (_d, s) = temp_store();
-    for (slug, ended) in [
-        ("eof00000", EndReason::Eof),
-        ("idle0000", EndReason::IdleTimeout),
-        ("dead0000", EndReason::TotalDeadline),
+    let exp = far();
+    for (slug, ended, expires_at) in [
+        ("eof00000", EndReason::Eof, exp + 1),
+        ("idle0000", EndReason::IdleTimeout, exp + 2),
+        ("dead0000", EndReason::TotalDeadline, exp + 3),
     ] {
         s.insert_paste_opts(NewPaste {
             ended,
+            expires_at,
             ..row(slug, b"body")
         })
         .unwrap();
@@ -898,7 +904,8 @@ fn stored_paste_carries_the_end_reason() {
             s.get_stored(slug).unwrap().unwrap(),
             StoredPaste {
                 body: b"body".to_vec(),
-                ended
+                ended,
+                expires_at
             }
         );
         assert_eq!(s.get_paste(slug).unwrap().unwrap(), b"body");
@@ -906,6 +913,7 @@ fn stored_paste_carries_the_end_reason() {
     s.insert_paste_opts(NewPaste {
         burn: true,
         ended: EndReason::TotalDeadline,
+        expires_at: exp + 4,
         ..row("burndead", b"gone")
     })
     .unwrap();
@@ -914,7 +922,8 @@ fn stored_paste_carries_the_end_reason() {
         s.claim_burn_stored("burndead").unwrap().unwrap(),
         StoredPaste {
             body: b"gone".to_vec(),
-            ended: EndReason::TotalDeadline
+            ended: EndReason::TotalDeadline,
+            expires_at: exp + 4
         }
     );
     assert_eq!(s.claim_burn_stored("burndead").unwrap(), None);

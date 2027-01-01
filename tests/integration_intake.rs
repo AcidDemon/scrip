@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scrip::config::Config;
-use scrip::intake::{accept_loop, bind_tcp, Ctx};
+use scrip::intake::{accept_loop, bind_tcp, now_epoch, store_paste, Ctx, PasteOpts, StoreOutcome};
 use scrip::store::Store;
 
 /// Deterministic slug source cycling through a fixed list, then repeating the
@@ -104,4 +104,47 @@ async fn second_conflict_gives_up_instead_of_looping() {
 
     // and nothing extra stored
     assert_eq!(ctx.store.get_paste("aaaaaaaa").unwrap().unwrap(), b"one");
+}
+
+/// `Stored` hands back the expiry its row got: the retention by default,
+/// the ttl when one is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_outcome_carries_the_row_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        db_path: dir.path().join("t.db"),
+        base_url: "https://t.local".into(),
+        ..Default::default()
+    };
+    let retention = config.retention_days as i64 * 86_400;
+    let store = Store::open(&config.db_path).unwrap();
+    let ctx = Arc::new(Ctx::new(config, store));
+    for (ttl_secs, span) in [(None, retention), (Some(600), 600)] {
+        let before = now_epoch();
+        let outcome = store_paste(
+            &ctx,
+            "::1".parse().unwrap(),
+            Arc::new(b"x".to_vec()),
+            PasteOpts {
+                ttl_secs,
+                ..Default::default()
+            },
+        )
+        .await;
+        let after = now_epoch();
+        let StoreOutcome::Stored {
+            slug, expires_at, ..
+        } = outcome
+        else {
+            panic!("{ttl_secs:?}: not stored");
+        };
+        assert!(
+            (before + span..=after + span).contains(&expires_at),
+            "{ttl_secs:?}: {expires_at} not within {before}..={after} plus {span}"
+        );
+        assert_eq!(
+            ctx.store.get_stored(&slug).unwrap().unwrap().expires_at,
+            expires_at
+        );
+    }
 }
