@@ -1019,15 +1019,23 @@ mod tests {
             std::thread::spawn(move || {
                 let conn = Connection::open(&path).unwrap();
                 conn.pragma_update(None, "synchronous", "OFF").unwrap();
+                // Each Store::open holds the write lock through back-to-back
+                // migrations. SQLite's busy handler backs off to 100 ms polls
+                // and can miss the gaps between them until its timeout fires,
+                // so the writer retries a busy INSERT itself instead.
+                conn.pragma_update(None, "busy_timeout", 0).unwrap();
                 let mut n = 0i64;
                 while !stop.load(Ordering::Relaxed) {
-                    conn.execute(
+                    match conn.execute(
                         "INSERT INTO paste (slug, body, size, created_at, expires_at)
                          VALUES (?1, x'61', 1, 1, 2)",
                         params![format!("p{n}")],
-                    )
-                    .unwrap();
-                    n += 1;
+                    ) {
+                        Ok(_) => n += 1,
+                        Err(rusqlite::Error::SqliteFailure(e, _))
+                            if e.code == rusqlite::ErrorCode::DatabaseBusy => {}
+                        Err(e) => panic!("writer insert failed: {e}"),
+                    }
                     std::thread::sleep(std::time::Duration::from_micros(300));
                 }
                 n

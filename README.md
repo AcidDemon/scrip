@@ -71,7 +71,21 @@ curl --data-binary @main.rs https://paste.example.com/
 `curl -F file=@main.rs https://paste.example.com/` works as well. scrip stores
 the file, not the form curl wraps around it. One file per upload.
 
-Both write paths return the same thing, a URL on stdout.
+To get the URL, the delete token and the expiry together, ask for JSON:
+
+```sh
+curl -H 'Accept: application/json' --data-binary @main.rs https://paste.example.com/
+```
+
+```json
+{"url":"https://paste.example.com/abcd1234","raw_url":"https://paste.example.com/raw/abcd1234","delete_token":"0123456789abcdef0123456789abcdef","expires_at":1798761600}
+```
+
+The reply is one line ending in a newline, and `expires_at` is in Unix seconds.
+`X-Delete-Token` is still sent, and errors are still plain text. Any other
+`Accept` value, including curl's default `*/*`, gets the plain URL.
+
+By default, both write paths return the same thing, a URL on stdout.
 
 The TCP port refuses what port scanners send to identify a service: a first
 line with control bytes text does not use (TLS and binary protocol probes, but
@@ -136,8 +150,24 @@ curl -X DELETE -H "X-Delete-Token: <token>" https://paste.example.com/<slug>
 ```
 
 The server stores only a hash of the token, which cannot authorize a delete.
-TCP replies contain only the URL, so nc pastes cannot be deleted this way;
-`scrip rm` still works.
+TCP replies contain only the URL by default, so nc pastes cannot be deleted
+this way; `scrip rm` still works.
+
+With `tcp_delete_hint = true`, a TCP reply adds the delete command as a second
+line:
+
+```
+https://paste.example.com/abcd1234
+delete: curl -X DELETE -H 'X-Delete-Token: <token>' 'https://paste.example.com/abcd1234'
+```
+
+The first line is the bare URL as before. The instance has to switch this
+setting on. Scripts that read the TCP reply as one line break when it is on,
+and the TCP port is not encrypted, so anyone who can read the reply on the
+wire can delete the paste. While the setting is on, `base_url` must be safe to
+put in a single-quoted shell word: the host takes letters, digits, `.` and `-`,
+the optional port takes digits, and the path takes letters, digits, `.`, `-`,
+`_`, `~` and `/`. Startup refuses anything else.
 
 ## Encryption at rest
 
@@ -219,6 +249,7 @@ lives at `/etc/scrip/scrip.toml` unless `--config` says otherwise.
 | `max_conns_per_source` | `12` | concurrent connections from one source, across TCP and HTTP |
 | `idle_timeout_secs` | `5` | silence that ends a read |
 | `total_deadline_secs` | `30` | hard ceiling on one paste |
+| `tcp_delete_hint` | `false` | add a delete command as a second line of the TCP reply; off keeps the bare URL |
 | `gc_interval_secs` | `3600` | how often expired pastes are swept |
 | `ban_reload_secs` | `10` | how often the ban table is re-read |
 | `autoban_threshold` | `20` | rate refusals inside the window that trigger an auto-ban |

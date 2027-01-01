@@ -75,7 +75,7 @@ records which of the three ended the read and says no more than "may be
 incomplete". The viewer shows a notice, `/raw` sends `X-Scrip-Incomplete: idle`
 or `deadline`, and the stored log line appends `ended by the idle timeout: may
 be incomplete` or `ended by the total deadline: may be incomplete`. The reply
-line is the same in all three cases. The HTTP path always records EOF: a slow
+is the same in all three cases. The HTTP path always records EOF: a slow
 request ends in a 504 and stores nothing.
 
 On success the server writes `<base_url>/<slug>\n` with no trailing NUL (fiche
@@ -84,6 +84,17 @@ sending, and closes. Draining matters: closing with unread bytes in the socket
 makes the kernel send RST instead of FIN, and an RST discards the reply that is
 still in flight. A read of zero bytes, or of whitespace alone, stores nothing
 and gets no reply.
+
+With `tcp_delete_hint = true`, a success reply adds a second line:
+`delete: curl -X DELETE -H 'X-Delete-Token: <token>' '<base_url>/<slug>'`. The
+first line is unchanged, and `reply_and_close` still writes both lines in one
+write within the reply deadline. Error replies stay one line. `validate`
+refuses the setting unless `base_url` matches
+`^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$`, so the URL in the
+single-quoted command cannot be read by the shell as another word. The token
+goes into the reply and no log line. A burn paste and a paste ended by a
+timeout use the same success reply. The TCP port is not encrypted, so whoever
+can read the reply on the wire can delete the paste.
 
 Scanners connect, send a probe and wait for an answer. Stored as is, every
 probe would become a paste, so the TCP path refuses a body that is one of:
@@ -297,7 +308,12 @@ GET  /raw/<slug>    text/plain; charset=utf-8, plus X-Scrip-Expires with the
                     deadline when a timeout ended the TCP upload; HEAD sends
                     none of them
 POST /              body is the paste, or the file of a multipart/form-data
-                    upload; returns the URL and X-Delete-Token
+                    upload; returns the URL and X-Delete-Token. When Accept
+                    names application/json, it returns status 200,
+                    Content-Type: application/json, Cache-Control: no-store
+                    and one line:
+                    {"url":...,"raw_url":...,"delete_token":...,"expires_at":...}
+                    with expires_at in Unix seconds; errors stay plain text
 DELETE /<slug>      X-Delete-Token authorizes; a wrong token is a 404
 GET  /assets/*      embedded static files, ban-checked but not rate-limited
 GET  /healthz       200, no body
