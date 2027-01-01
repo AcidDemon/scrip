@@ -136,8 +136,24 @@ curl -X DELETE -H "X-Delete-Token: <token>" https://paste.example.com/<slug>
 ```
 
 The server stores only a hash of the token, which cannot authorize a delete.
-TCP replies contain only the URL, so nc pastes cannot be deleted this way;
-`scrip rm` still works.
+TCP replies contain only the URL by default, so nc pastes cannot be deleted
+this way; `scrip rm` still works.
+
+With `tcp_delete_hint = true`, a TCP reply adds the delete command as a second
+line:
+
+```
+https://paste.example.com/abcd1234
+delete: curl -X DELETE -H 'X-Delete-Token: <token>' 'https://paste.example.com/abcd1234'
+```
+
+The first line is the bare URL as before. The instance has to switch this
+setting on. Scripts that read the TCP reply as one line break when it is on,
+and the TCP port is not encrypted, so anyone who can read the reply on the
+wire can delete the paste. While the setting is on, `base_url` must be safe to
+put in a single-quoted shell word: the host takes letters, digits, `.` and `-`,
+the optional port takes digits, and the path takes letters, digits, `.`, `-`,
+`_`, `~` and `/`. Startup refuses anything else.
 
 ## Encryption at rest
 
@@ -218,6 +234,7 @@ lives at `/etc/scrip/scrip.toml` unless `--config` says otherwise.
 | `max_conns_per_source` | `12` | concurrent connections from one source, across TCP and HTTP |
 | `idle_timeout_secs` | `5` | silence that ends a read |
 | `total_deadline_secs` | `30` | hard ceiling on one paste |
+| `tcp_delete_hint` | `false` | add a delete command as a second line of the TCP reply; off keeps the bare URL |
 | `gc_interval_secs` | `3600` | how often expired pastes are swept |
 | `ban_reload_secs` | `10` | how often the ban table is re-read |
 | `autoban_threshold` | `20` | rate refusals inside the window that trigger an auto-ban |

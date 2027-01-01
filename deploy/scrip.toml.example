@@ -27,6 +27,10 @@ db_path = "/var/lib/scrip/scrip.db"
 #max_conns_per_source = 12
 #idle_timeout_secs = 5
 #total_deadline_secs = 30
+# Print the delete command as a second line of the TCP reply. Scripts that read
+# the reply as one line break when this is on.
+# The TCP port is not encrypted, so whoever can read the reply on the wire can delete the paste.
+#tcp_delete_hint = false
 #gc_interval_secs = 3600
 #ban_reload_secs = 10
 #autoban_threshold = 20

@@ -33,6 +33,7 @@ pub struct Config {
     pub max_paste_bytes: u64,
     pub idle_timeout_secs: u64,
     pub total_deadline_secs: u64,
+    pub tcp_delete_hint: bool,
     pub retention_days: u64,
     pub quota_bytes: u64,
     pub rate_per_minute: f64,
@@ -73,6 +74,7 @@ impl Default for Config {
             max_paste_bytes: 512 * 1024,
             idle_timeout_secs: 5,
             total_deadline_secs: 30,
+            tcp_delete_hint: false,
             retention_days: 30,
             quota_bytes: 1024 * 1024 * 1024,
             rate_per_minute: 6.0,
@@ -97,6 +99,37 @@ impl Default for Config {
             encrypt_at_rest: false,
             contact_email: None,
         }
+    }
+}
+
+/// Matches `^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$`.
+fn base_url_is_shell_safe(s: &str) -> bool {
+    let Some(mut rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        .count();
+    if host_len == 0 {
+        return false;
+    }
+    rest = &rest[host_len..];
+    if let Some(after) = rest.strip_prefix(':') {
+        let port_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if port_len == 0 {
+            return false;
+        }
+        rest = &after[port_len..];
+    }
+    match rest.strip_prefix('/') {
+        Some(path) => path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'/' | b'-')),
+        None => rest.is_empty(),
     }
 }
 
@@ -195,6 +228,14 @@ impl Config {
             }
             Some(_) => {}
         }
+        if self.tcp_delete_hint && !base_url_is_shell_safe(&self.base_url) {
+            return Err(
+                "tcp_delete_hint requires base_url to be shell-safe: the host takes \
+                 letters, digits, '.' and '-', the optional port takes digits, and \
+                 the path takes letters, digits, '.', '-', '_', '~' and '/'"
+                    .into(),
+            );
+        }
         self.trusted_nets()?;
         if self.max_paste_bytes == 0 {
             return Err("max_paste_bytes must be at least 1".into());
@@ -255,9 +296,55 @@ mod tests {
         assert_eq!(c.read_burst, 60.0);
         assert_eq!(c.idle_timeout_secs, 5);
         assert_eq!(c.total_deadline_secs, 30);
+        assert!(!c.tcp_delete_hint);
         assert_eq!(c.public_tcp_port, None);
         assert!(!c.listen_tcp.is_empty());
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn tcp_delete_hint_defaults_off_and_guards_shell_safe_base_url() {
+        assert!(!Config::default().tcp_delete_hint);
+        let c = Config {
+            tcp_delete_hint: true,
+            ..Config::default()
+        };
+        assert!(c.validate().is_ok());
+        for good in [
+            "https://paste.example",
+            "https://paste.example:8443/p/a_b~c.d-e",
+        ] {
+            let c = Config {
+                tcp_delete_hint: true,
+                base_url: good.into(),
+                ..Config::default()
+            };
+            assert!(c.validate().is_ok(), "{good}");
+        }
+        for bad in [
+            "https://paste.example/a b",
+            "https://paste.example/a'b",
+            "https://paste.example/a$b",
+            "https://paste.example/a`b",
+            "https://paste.example'x",
+            "https://paste example",
+            "https://pa$te.example",
+            "https://paste.example:8'0",
+            "https://paste.example:80'",
+            "https://paste.example:",
+            "https://paste.example?x",
+        ] {
+            let c = Config {
+                tcp_delete_hint: true,
+                base_url: bad.into(),
+                ..Config::default()
+            };
+            let err = c.validate().unwrap_err();
+            assert!(
+                err.contains("tcp_delete_hint") && err.contains("base_url"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]

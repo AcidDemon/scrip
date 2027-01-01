@@ -203,8 +203,8 @@ pub enum StoreOutcome {
     Stored {
         slug: String,
         /// Hex token whose SHA-256 the row stores; presenting it authorizes
-        /// HTTP DELETE. The TCP door has no reply channel for it and drops
-        /// it, so the one-line `nc` reply contract stays intact.
+        /// HTTP DELETE. The TCP door puts it in the reply only when
+        /// `tcp_delete_hint` is on.
         delete_token: String,
         /// The row's expiry, in Unix seconds.
         expires_at: i64,
@@ -243,6 +243,15 @@ fn delete_token() -> (String, Vec<u8>) {
 
 /// Reply text for both doors when a source is over `max_pastes_per_source`.
 pub const SOURCE_CAPPED_MSG: &str = "scrip: paste limit reached for your network\n";
+
+fn success_reply(base_url: &str, slug: &str, delete_token: &str, tcp_delete_hint: bool) -> String {
+    let url = format!("{base_url}/{slug}");
+    if tcp_delete_hint {
+        format!("{url}\ndelete: curl -X DELETE -H 'X-Delete-Token: {delete_token}' '{url}'\n")
+    } else {
+        format!("{url}\n")
+    }
+}
 
 /// Whether an address may ever reach the ban list. Loopback is how the local
 /// proxy and every health check appear; the unspecified, link-local and
@@ -690,8 +699,15 @@ async fn handle(mut stream: TcpStream, ip: IpAddr, ctx: Arc<Ctx>) {
         ..Default::default()
     };
     match store_paste(&ctx, ip, body, opts).await {
-        StoreOutcome::Stored { slug, .. } => {
-            let reply = format!("{}/{}\n", ctx.config.base_url, slug);
+        StoreOutcome::Stored {
+            slug, delete_token, ..
+        } => {
+            let reply = success_reply(
+                &ctx.config.base_url,
+                &slug,
+                &delete_token,
+                ctx.config.tcp_delete_hint,
+            );
             reply_and_close(&mut stream, reply.as_bytes()).await;
         }
         StoreOutcome::QuotaFull => reply_and_close(&mut stream, b"scrip: storage full\n").await,
@@ -779,5 +795,59 @@ mod tests {
         );
         assert!(!off.contains("abcd1234"), "off mode must not log the slug");
         assert!(!off.contains("203.0.113.5"), "off mode must not log the IP");
+    }
+
+    #[test]
+    fn success_reply_shape_follows_the_hint() {
+        let url = "https://t.local/abcd1234";
+        assert_eq!(
+            success_reply("https://t.local", "abcd1234", "deadbeef", false),
+            format!("{url}\n")
+        );
+        assert_eq!(
+            success_reply("https://t.local", "abcd1234", "deadbeef", true),
+            format!("{url}\ndelete: curl -X DELETE -H 'X-Delete-Token: deadbeef' '{url}'\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn burn_paste_uses_the_two_line_reply_when_the_hint_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            db_path: dir.path().join("t.db"),
+            base_url: "https://t.local".into(),
+            tcp_delete_hint: true,
+            ..Default::default()
+        };
+        let store = crate::store::Store::open(&config.db_path).unwrap();
+        let ctx = Arc::new(Ctx::new(config, store));
+        let outcome = store_paste(
+            &ctx,
+            "::1".parse().unwrap(),
+            Arc::new(b"burn".to_vec()),
+            PasteOpts {
+                burn: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let StoreOutcome::Stored {
+            slug, delete_token, ..
+        } = outcome
+        else {
+            panic!("burn paste was not stored");
+        };
+        let reply = success_reply(
+            &ctx.config.base_url,
+            &slug,
+            &delete_token,
+            ctx.config.tcp_delete_hint,
+        );
+        assert_eq!(reply.lines().count(), 2, "{reply:?}");
+        assert_eq!(
+            reply.lines().next().unwrap(),
+            format!("https://t.local/{slug}")
+        );
+        assert!(reply.lines().nth(1).unwrap().starts_with("delete: curl "));
     }
 }

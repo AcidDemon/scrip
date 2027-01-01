@@ -2,13 +2,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct Server {
     child: Child,
     port: u16,
     http_port: u16,
+    logs: Arc<Mutex<Vec<String>>>,
     _dir: tempfile::TempDir,
 }
 
@@ -69,8 +70,11 @@ fn start_raw(config_body: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> S
         .unwrap();
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let captured = logs.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            captured.lock().unwrap().push(line.clone());
             // Send may fail once the receiver gives up waiting; keep
             // draining regardless so the child's stdout pipe never fills.
             let _ = tx.send(line);
@@ -82,6 +86,7 @@ fn start_raw(config_body: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> S
         child,
         port: 0,
         http_port: 0,
+        logs,
         _dir: dir,
     };
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -123,6 +128,101 @@ fn paste(port: u16, body: &[u8]) -> String {
 
 fn slug_of(reply: &str) -> &str {
     reply.trim().rsplit('/').next().unwrap()
+}
+
+/// Split a command line into shell words, with single quotes as the only
+/// quoting form this protocol emits.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            ' ' | '\t' => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            _ => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// Check a two-line delete-hint reply and return its URL, token and the
+/// shell words of the command on the second line.
+fn two_line_reply(reply: &str) -> (String, String, Vec<String>) {
+    let mut lines = reply.lines();
+    let url = lines.next().unwrap().to_string();
+    let second = lines.next().expect("second line missing");
+    assert!(lines.next().is_none(), "reply has extra lines: {reply:?}");
+    assert!(
+        reply.ends_with('\n'),
+        "reply must end with a newline: {reply:?}"
+    );
+    let command = second
+        .strip_prefix("delete: ")
+        .unwrap_or_else(|| panic!("second line must start with delete: {second:?}"));
+    let words = shell_words(command);
+    assert_eq!(words.len(), 6, "{words:?}");
+    assert_eq!(words[0], "curl");
+    assert_eq!(words[1], "-X");
+    assert_eq!(words[2], "DELETE");
+    assert_eq!(words[3], "-H");
+    let token = words[4]
+        .strip_prefix("X-Delete-Token: ")
+        .unwrap_or_else(|| panic!("fifth word is not the token header: {:?}", words[4]))
+        .to_string();
+    assert_eq!(words[5], url);
+    assert_eq!(
+        second,
+        format!("delete: curl -X DELETE -H 'X-Delete-Token: {token}' '{url}'")
+    );
+    (url, token, words)
+}
+
+fn http_delete(port: u16, slug: &str, token: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.write_all(
+        format!("DELETE /{slug} HTTP/1.0\r\nHost: e2e.local\r\nX-Delete-Token: {token}\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).unwrap();
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&buf[..split]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (
+        status,
+        String::from_utf8_lossy(&buf[split + 4..]).to_string(),
+    )
 }
 
 /// Minimal HTTP/1.0 GET client. e2e stays black-box, so it links neither the
@@ -939,4 +1039,150 @@ fn encrypted_nc_paste_replies_one_token_line_and_reads_back() {
     let (st, _, body) = http_get(sv.http_port, &format!("/raw/{token}"));
     assert_eq!(st, 200);
     assert_eq!(body, b"enc over nc");
+}
+
+#[test]
+fn tcp_delete_hint_off_reply_is_the_exact_bare_url() {
+    let sv = start("");
+    let reply = paste(sv.port, b"off by default");
+    let slug = slug_of(&reply);
+    assert_eq!(reply, format!("https://e2e.local/{slug}\n"));
+    assert!(!reply.contains("delete:"), "{reply:?}");
+}
+
+#[test]
+fn tcp_delete_hint_on_prints_a_usable_delete_command() {
+    let sv = start("tcp_delete_hint = true\n");
+    let reply = paste(sv.port, b"delete me");
+    let (url, token, _) = two_line_reply(&reply);
+    assert!(url.starts_with("https://e2e.local/"), "{url}");
+    let slug = url.rsplit('/').next().unwrap();
+    let (st, body) = http_delete(sv.http_port, slug, &token);
+    assert_eq!(st, 200);
+    assert_eq!(body.trim(), "deleted");
+    let (st, _, _) = http_get(sv.http_port, &format!("/raw/{slug}"));
+    assert_eq!(st, 404);
+}
+
+#[test]
+fn tcp_delete_hint_refuses_unsafe_base_url_at_startup() {
+    for bad in [
+        "https://e2e.local/a b",
+        "https://e2e.local/a'b",
+        "https://e2e.local/a$b",
+        "https://e2e.local/a`b",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("scrip.toml");
+        let db = dir.path().join("e2e.db");
+        std::fs::write(
+            &cfg,
+            format!(
+                "db_path = \"{}\"\nlisten_tcp = [\"127.0.0.1:0\"]\nlisten_http = [\"127.0.0.1:0\"]\nbase_url = \"{bad}\"\ntcp_delete_hint = true\n",
+                db.display()
+            ),
+        )
+        .unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_scrip"));
+        cmd.args(["run", "--config"]).arg(&cfg);
+        let out = output_with_timeout(&mut cmd, Duration::from_secs(10));
+        assert!(!out.status.success(), "{bad} must be refused at startup");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("tcp_delete_hint") && stderr.contains("base_url"),
+            "{bad}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn tcp_delete_hint_keeps_error_replies_one_line() {
+    let sv = start("tcp_delete_hint = true\nmax_paste_bytes = 100\nquota_bytes = 1000\n");
+    assert_eq!(
+        paste(sv.port, &[b'a'; 200]),
+        "scrip: paste too large (max 100 bytes)\n"
+    );
+
+    let sv = start("tcp_delete_hint = true\nmax_paste_bytes = 400\nquota_bytes = 500\n");
+    assert_eq!(paste(sv.port, &[b'a'; 400]), "scrip: storage full\n");
+
+    let sv = start("tcp_delete_hint = true\nrate_burst = 1\nrate_per_minute = 0.6\n");
+    let first = paste(sv.port, b"one");
+    assert_eq!(first.lines().count(), 2, "{first:?}");
+    assert_eq!(
+        paste(sv.port, b"two"),
+        "scrip: rate limited, try again later\n"
+    );
+
+    let sv = start("tcp_delete_hint = true\nmax_pastes_per_source = 1\n");
+    let first = paste(sv.port, b"one");
+    assert_eq!(first.lines().count(), 2, "{first:?}");
+    assert_eq!(
+        paste(sv.port, b"two"),
+        "scrip: paste limit reached for your network\n"
+    );
+
+    let sv = start("tcp_delete_hint = true\n");
+    let refused = paste(sv.port, b"GET / HTTP/1.0\r\n\r\n");
+    assert!(refused.starts_with("scrip: refused "), "{refused:?}");
+    assert_eq!(refused.lines().count(), 1, "{refused:?}");
+}
+
+#[test]
+fn tcp_delete_hint_on_timeout_ended_paste_gets_two_lines() {
+    let sv = start("tcp_delete_hint = true\nidle_timeout_secs = 1\ntotal_deadline_secs = 5\n");
+    let mut s = connect(sv.port);
+    s.write_all(b"partial data").unwrap();
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).unwrap();
+    let (url, token, _) = two_line_reply(&reply);
+    let slug = url.rsplit('/').next().unwrap();
+    assert_eq!(db_body(&sv, slug).unwrap(), b"partial data");
+    let (st, head, _) = http_get(sv.http_port, &format!("/raw/{slug}"));
+    assert_eq!(st, 200);
+    assert!(head.contains("\r\nx-scrip-incomplete: idle"), "{head}");
+    let (st, body) = http_delete(sv.http_port, slug, &token);
+    assert_eq!(st, 200);
+    assert_eq!(body.trim(), "deleted");
+}
+
+#[test]
+fn tcp_delete_hint_on_works_with_encrypt_at_rest() {
+    let sv = start("tcp_delete_hint = true\nencrypt_at_rest = true\n");
+    let reply = paste(sv.port, b"enc over nc");
+    let (url, token, _) = two_line_reply(&reply);
+    let slug = url.rsplit('/').next().unwrap();
+    assert_eq!(slug.len(), 26);
+    let (st, _, body) = http_get(sv.http_port, &format!("/raw/{slug}"));
+    assert_eq!(st, 200);
+    assert_eq!(body, b"enc over nc");
+    let (st, body) = http_delete(sv.http_port, slug, &token);
+    assert_eq!(st, 200);
+    assert_eq!(body.trim(), "deleted");
+    let (st, _, _) = http_get(sv.http_port, &format!("/raw/{slug}"));
+    assert_eq!(st, 404);
+}
+
+#[test]
+fn tcp_delete_hint_token_is_not_logged() {
+    let sv = start("tcp_delete_hint = true\nlog_pastes = \"full\"\n");
+    let reply = paste(sv.port, b"logged?");
+    let (_, token, _) = two_line_reply(&reply);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let logs = loop {
+        let logs = sv.logs.lock().unwrap().join("\n");
+        if logs.contains("stored paste as") {
+            break logs;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no stored paste log line: {logs:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(logs.contains("stored paste as"), "{logs:?}");
+    assert!(
+        !logs.contains(&token),
+        "delete token leaked into logs: {logs}"
+    );
 }
