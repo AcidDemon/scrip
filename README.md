@@ -305,6 +305,7 @@ lives at `/etc/scrip/scrip.toml` unless `--config` says otherwise.
 | `trusted_proxies` | `["127.0.0.0/8", "::1/128"]` | networks, in CIDR form, whose `X-Forwarded-For` is believed; empty believes nobody, and a /0 is refused |
 | `tcp_proxy_protocol` | `false` | a TCP connection from a peer in `trusted_proxies` must start with a PROXY protocol header, version 1 or 2, and the address in it is the source. Every address in `trusted_proxies` is then believed about who the client is, so list only the proxy. Turn it on only when everything that can reach the TCP port from a listed address writes the header: behind sslh, stunnel, a Tor onion service or an SSH tunnel that does not, a client can pick its own address, and with the default list that is anything on the host. See [the PROXY protocol](deploy/README.md#proxy-protocol-on-the-tcp-port) |
 | `max_paste_bytes` | `524288` | size cap per paste |
+| `max_inflight_bytes` | `268435456` | upload bytes that all connections on both listeners may hold in memory at once. An upload that would go past it gets `scrip: busy, try again` on TCP and a 503 on HTTP, and nothing is stored. Must be at least `max_paste_bytes` + 4096 |
 | `quota_bytes` | `1073741824` | total store cap, evicts expired and half-aged pastes before refusing |
 | `retention_days` | `30` | age at which a paste is deleted |
 | `rate_per_minute` | `6.0` | pastes per minute per source |

@@ -31,9 +31,10 @@ StateDirectoryMode=0700
 # Needs systemd 256+; on older systemd use PrivateUsers=yes instead.
 PrivateUsers=self
 RemoveIPC=yes
-# max_conns (1024) x max_paste_bytes (512KiB) = 512MiB, but a paste is held as
-# the request body, a copy, and under encrypt_at_rest a sealed copy, so worst
-# case is ~1.5GiB of intake buffers + SQLite cache + runtime.
+# Upload bodies in memory are capped by max_inflight_bytes (256MiB) across both
+# doors. Under encrypt_at_rest each gets a sealed copy while it is stored, as
+# much again, so the worst case is ~512MiB of intake buffers + SQLite cache +
+# runtime.
 MemoryMax=2G
 LimitNOFILE=8192
 SystemCallFilter=@system-service

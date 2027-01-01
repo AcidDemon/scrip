@@ -66,6 +66,13 @@ loop has these rules:
   the deadline wins.
 - Size cap, 512 KiB by default. Going over stores nothing and replies with
   an error line.
+- Upload budget, `max_inflight_bytes`, 256 MiB by default, shared by every
+  upload on both doors. Each read is checked against the size cap first and
+  then charged to the budget before its bytes are kept. A read that does not
+  fit stores nothing and replies `scrip: busy, try again`. It is no strike
+  toward an auto-ban, since the server is full and the source did nothing
+  wrong. The bytes go back when the upload is stored or refused, before the
+  reply is written.
 - EOF, the client shutting down its write side, ends the read normally, with
   `ended = 0`.
 
@@ -337,7 +344,13 @@ than `binary`, `8bit` or `7bit`. Other part headers are ignored. A refusal is a
 400 with one line naming the fault, and nothing is stored. The request body may
 run 4096 bytes past `max_paste_bytes` to leave room for the envelope, but the
 paste itself, raw body or file, is held to `max_paste_bytes` and is a 413 above
-it. Every other content type is stored as received, including
+it. A declared `Content-Length` past the request limit is a 413 before any of
+the body is read. The body is read frame by frame into one buffer, and each
+frame is checked against the request limit and then charged to the same
+`max_inflight_bytes` budget as the TCP door. A frame that does not fit is a 503
+with `busy, try again` and stores nothing. The declared length is never
+charged, only the bytes that arrive, and the file part of a form is cut out of
+that buffer without a copy. Every other content type is stored as received, including
 `application/x-www-form-urlencoded`, because `curl --data-binary @file` sends
 that type too.
 

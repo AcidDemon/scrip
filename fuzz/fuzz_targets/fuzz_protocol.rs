@@ -40,6 +40,7 @@ fuzz_target!(|input: Input| {
             cap,
             std::time::Duration::from_secs(30),
             std::time::Duration::from_secs(30),
+            &mut |_| true,
         )
         .await
         {

@@ -35,6 +35,9 @@ pub struct Config {
     /// with a PROXY protocol header, whose address then counts as the source.
     pub tcp_proxy_protocol: bool,
     pub max_paste_bytes: u64,
+    /// The most upload bytes that all connections on both doors may hold in
+    /// memory at once. An upload that would go past it gets a busy reply.
+    pub max_inflight_bytes: u64,
     pub idle_timeout_secs: u64,
     pub total_deadline_secs: u64,
     pub tcp_delete_hint: bool,
@@ -77,6 +80,7 @@ impl Default for Config {
             trusted_proxies: vec!["127.0.0.0/8".into(), "::1/128".into()],
             tcp_proxy_protocol: false,
             max_paste_bytes: 512 * 1024,
+            max_inflight_bytes: 256 * 1024 * 1024,
             idle_timeout_secs: 5,
             total_deadline_secs: 30,
             tcp_delete_hint: false,
@@ -245,6 +249,16 @@ impl Config {
         if self.max_paste_bytes == 0 {
             return Err("max_paste_bytes must be at least 1".into());
         }
+        let one_upload = self
+            .max_paste_bytes
+            .saturating_add(crate::http::ENVELOPE_ALLOWANCE as u64);
+        if self.max_inflight_bytes < one_upload {
+            return Err(format!(
+                "max_inflight_bytes must be at least max_paste_bytes + {} ({one_upload}), \
+                 so that one upload at the size cap fits",
+                crate::http::ENVELOPE_ALLOWANCE
+            ));
+        }
         if self.quota_bytes < self.max_paste_bytes {
             return Err("quota_bytes must be at least max_paste_bytes".into());
         }
@@ -297,6 +311,7 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.base_url, "http://localhost:8080");
         assert_eq!(c.max_paste_bytes, 512 * 1024);
+        assert_eq!(c.max_inflight_bytes, 268_435_456);
         assert_eq!(c.read_rate_per_min, 120.0);
         assert_eq!(c.read_burst, 60.0);
         assert_eq!(c.idle_timeout_secs, 5);
@@ -420,6 +435,23 @@ mod tests {
         assert_eq!(c.log_mode(), LogPastes::Url);
         let c: Config = toml::from_str("log_pastes = \"off\"\n").unwrap();
         assert_eq!(c.log_mode(), LogPastes::Off);
+    }
+
+    #[test]
+    fn inflight_budget_must_hold_one_upload_at_the_cap() {
+        let envelope = crate::http::ENVELOPE_ALLOWANCE as u64;
+        let cap = Config::default().max_paste_bytes;
+        let with = |max_paste_bytes, max_inflight_bytes| Config {
+            max_paste_bytes,
+            max_inflight_bytes,
+            ..Config::default()
+        };
+        let err = with(cap, cap + envelope - 1).validate().unwrap_err();
+        assert!(err.contains("max_inflight_bytes"), "{err}");
+        assert!(err.contains("one upload at the size cap"), "{err}");
+        assert!(with(cap, cap + envelope).validate().is_ok());
+        assert!(with(100, 100 + envelope - 1).validate().is_err());
+        assert!(with(100, 100 + envelope).validate().is_ok());
     }
 
     #[test]

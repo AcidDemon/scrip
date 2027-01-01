@@ -27,6 +27,9 @@ db_path = "/var/lib/scrip/scrip.db"
 # Set when a NAT or load balancer maps another public port to listen_tcp.
 #public_tcp_port = 9999
 #max_paste_bytes = 524288
+# Upload bytes held in memory at once, across both listeners. Past it, new
+# uploads get a busy reply. At least max_paste_bytes + 4096.
+#max_inflight_bytes = 268435456
 #quota_bytes = 1073741824
 #retention_days = 30
 #rate_per_minute = 6.0
