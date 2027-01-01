@@ -48,6 +48,9 @@ const LANDING_CSS: &str = include_str!("../assets/landing.css");
 const VIEW_CSS: &str = include_str!("../assets/view.css");
 const LOG_JS: &str = include_str!("../assets/log.js");
 
+/// How far a request body may run past max_paste_bytes.
+pub const ENVELOPE_ALLOWANCE: usize = 4096;
+
 const JS: &str = "application/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 
@@ -85,7 +88,9 @@ static SHELL_PAGE: LazyLock<String> =
     LazyLock::new(|| SHELL.replace("{vendored}", &format!("/assets/{}", *VENDORED_TAG)));
 
 pub fn router(ctx: Arc<Ctx>) -> Router {
-    let max = ctx.config.max_paste_bytes as usize;
+    // Room for a multipart envelope around a file right at the cap; `create`
+    // holds the paste itself to max_paste_bytes.
+    let max = (ctx.config.max_paste_bytes as usize).saturating_add(ENVELOPE_ALLOWANCE);
     Router::new()
         .route("/", get(landing).post(create))
         .route("/healthz", get(|| async { "" }))
@@ -704,6 +709,26 @@ async fn create(
 ) -> Response {
     // Ban + rate already ran in PolicyGate, before the body was collected.
     let ip = client_ip(peer.ip(), &headers);
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.as_bytes())
+        .unwrap_or_default();
+    // `curl -F file=@x`: the paste is the file, not the form around it.
+    let body = if crate::multipart::is_form_data(content_type) {
+        match crate::multipart::parse(content_type, &body) {
+            Ok(part) => body.slice_ref(part.data),
+            Err(e) => return text(StatusCode::BAD_REQUEST, format!("{e}\n")),
+        }
+    } else {
+        body
+    };
+    let cap = ctx.config.max_paste_bytes;
+    if body.len() as u64 > cap {
+        return text(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("paste too large (max {cap} bytes)\n"),
+        );
+    }
     if body.is_empty() {
         return text(StatusCode::BAD_REQUEST, "empty paste\n".into());
     }
