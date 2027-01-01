@@ -409,19 +409,6 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> IpAddr
     peer
 }
 
-/// Bytes as KiB or MiB, whichever reads better at this size.
-fn human_bytes(n: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * KIB;
-    if n >= MIB && n.is_multiple_of(MIB) {
-        format!("{} MiB", n / MIB)
-    } else if n >= MIB {
-        format!("{:.1} MiB", n as f64 / MIB as f64)
-    } else {
-        format!("{} KiB", n.div_ceil(KIB))
-    }
-}
-
 /// Trims a float for display: 6.0 reads as "6", 6.5 stays "6.5".
 fn human_rate(n: f64) -> String {
     if (n - n.round()).abs() < f64::EPSILON {
@@ -452,7 +439,10 @@ async fn landing(State(ctx): State<Arc<Ctx>>) -> Response {
             .replace("{host}", base_host(&c.base_url))
             .replace("{tcp_port}", &tcp_port.to_string())
             .replace("{idle_timeout_secs}", &c.idle_timeout_secs.to_string())
-            .replace("{max_paste_size}", &human_bytes(c.max_paste_bytes))
+            .replace(
+                "{max_paste_size}",
+                &crate::cli_util::human_bytes(c.max_paste_bytes),
+            )
             .replace("{retention_days}", &c.retention_days.to_string())
             .replace("{rate_per_minute}", &human_rate(c.rate_per_minute))
             .replace(

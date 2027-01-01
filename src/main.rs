@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
-use scrip::cli_util::{ban_target, expiry, parse_duration_secs, paste_ref};
+use scrip::cli_util::{age, ban_target, expiry, human_bytes, parse_duration_secs, paste_ref};
 use scrip::config::Config;
 use scrip::intake::{self, Ctx};
 use scrip::store::Store;
@@ -28,6 +28,8 @@ enum Cmd {
     Rm(RmArgs),
     /// Sweep expired pastes now
     Gc(DbArgs),
+    /// Print what the instance holds, one `name: value` per line
+    Stats(DbArgs),
 }
 
 #[derive(Args)]
@@ -105,24 +107,31 @@ struct RmArgs {
     db: DbArgs,
 }
 
-/// Where a CLI verb's database lives: the config file's `db_path`, overridden
-/// by `--db`.
-fn store_path(db: &DbArgs) -> Result<std::path::PathBuf, String> {
+/// The config file, with `db_path` overridden by `--db`.
+fn db_config(db: &DbArgs) -> Result<Config, String> {
     let mut config = Config::load(db.config.as_deref())?;
     if let Some(p) = &db.db {
         config.db_path = p.clone();
     }
-    Ok(config.db_path)
+    Ok(config)
+}
+
+/// Where a CLI verb's database lives.
+fn store_path(db: &DbArgs) -> Result<PathBuf, String> {
+    Ok(db_config(db)?.db_path)
 }
 
 fn open_store(db: &DbArgs) -> Result<Store, String> {
-    let path = store_path(db)?;
+    open_store_at(&store_path(db)?)
+}
+
+fn open_store_at(path: &std::path::Path) -> Result<Store, String> {
     // Connection::open has CREATE semantics; without this check every verb
     // silently "succeeds" against a fresh empty DB on a wrong/typo'd path.
     if !path.exists() {
         return Err(format!("no database at {}", path.display()));
     }
-    Store::open(&path).map_err(|e| format!("open db {}: {e}", path.display()))
+    Store::open(path).map_err(|e| format!("open db {}: {e}", path.display()))
 }
 
 impl Cmd {
@@ -359,6 +368,65 @@ fn gc_cmd(args: DbArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn stats_cmd(args: DbArgs) -> Result<(), String> {
+    let config = db_config(&args)?;
+    let store = open_store_at(&config.db_path)?;
+    let now = scrip::intake::now_epoch();
+    let stats = store.stats(now).map_err(|e| format!("stats: {e}"))?;
+    let file_size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).ok();
+    let mut wal = config.db_path.clone().into_os_string();
+    wal.push("-wal");
+    let files = (
+        file_size(&config.db_path).unwrap_or(0),
+        file_size(std::path::Path::new(&wal)),
+    );
+    print!("{}", stats_text(&stats, config.quota_bytes, now, files));
+    Ok(())
+}
+
+/// The `scrip stats` output. The names before the colons are fixed, so
+/// scripts can grep for them; a line with no value is left out.
+fn stats_text(
+    s: &scrip::store::Stats,
+    quota: u64,
+    now: i64,
+    (db, wal): (u64, Option<u64>),
+) -> String {
+    let mut out = format!("pastes: {}\n", s.pastes);
+    let share = if quota > 0 {
+        format!(" ({:.1} %)", s.bytes as f64 * 100.0 / quota as f64)
+    } else {
+        String::new()
+    };
+    out += &format!(
+        "bytes: {} of {}{share}\n",
+        human_bytes(s.bytes),
+        human_bytes(quota)
+    );
+    if let Some(n) = s.largest {
+        out += &format!("largest: {}\n", human_bytes(n));
+    }
+    if let Some(t) = s.oldest_created {
+        out += &format!("oldest: {}\n", age(t, now));
+    }
+    if let Some(t) = s.newest_created {
+        out += &format!("newest: {}\n", age(t, now));
+    }
+    out += &format!("expire within 24h: {}\n", s.expiring_soon);
+    out += &format!("expired: {}\n", s.expired);
+    out += &format!("burn pastes: {}\n", s.unread_burns);
+    if s.bans > 0 {
+        out += &format!("bans: {} ({} automatic)\n", s.bans, s.auto_bans);
+    } else {
+        out += "bans: 0\n";
+    }
+    out += &match wal {
+        Some(w) => format!("database: {}, WAL {}\n", human_bytes(db), human_bytes(w)),
+        None => format!("database: {}, no WAL\n", human_bytes(db)),
+    };
+    out
+}
+
 fn init_tracing(stderr: bool) {
     if stderr {
         tracing_subscriber::fmt()
@@ -395,6 +463,7 @@ fn main() {
         Cmd::Ban(a) => ban_cmd(a.cmd),
         Cmd::Rm(a) => rm_cmd(a),
         Cmd::Gc(a) => gc_cmd(a),
+        Cmd::Stats(a) => stats_cmd(a),
     };
     if let Err(e) = result {
         eprintln!("scrip: {e}");
