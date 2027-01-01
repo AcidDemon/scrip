@@ -175,10 +175,13 @@ listen_http = ["127.0.0.1:8080"]
 Put a reverse proxy in front for TLS and point `base_url` at it. scrip reads
 `X-Forwarded-For` only when the connection comes from a network listed in
 `trusted_proxies`, which is loopback unless you change it. It reads the header
-from the right, passes over every entry inside those networks, and takes the
-first one outside them as the client. A proxy on another address, such as a
-container bridge, has to be listed there; a connection from anywhere else is
-keyed on its own address and its header is ignored.
+from the right and passes over every entry inside those networks. The first
+entry that is loopback or outside them is the client. A loopback entry always
+ends the walk, whatever the list says, because a relay on the host such as
+sslh or stunnel looks just like a second proxy. A proxy on another address,
+such as a container bridge, has to be listed there; a connection from anywhere
+else is keyed on its own address and its header is ignored. List only proxies
+you run: anyone inside a listed network can name any client address.
 [`deploy/`](deploy/) has a hardened systemd unit and an nftables ruleset.
 
 For Podman or Docker, the root `Containerfile` builds a shell-free `scratch`

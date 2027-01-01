@@ -66,10 +66,10 @@ fuzz_target!(|input: Input| {
     }
 
     // Invariant: anything but the peer is an address written in the header
-    // that lies in no trusted network.
+    // that is loopback or lies in no trusted network.
     assert!(
-        !trusted.iter().any(|n| n.contains(&result)),
-        "{result} is trusted"
+        result.is_loopback() || !trusted.iter().any(|n| n.contains(&result)),
+        "{result} is a trusted proxy"
     );
     let in_header = headers
         .get_all("x-forwarded-for")
