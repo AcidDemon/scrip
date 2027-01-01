@@ -589,6 +589,24 @@ async fn a_trusted_proxy_off_loopback_is_never_auto_banned() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_auto_ban_falls_inside_a_listed_network_wider_than_the_ban() {
+    // Podman's default network listed whole: a /32 ban on one of its
+    // addresses lies inside it and may be the proxy.
+    let (_dir, ctx) = autoban_ctx(&["127.0.0.0/8", "::1/128", "10.88.0.0/16"]);
+    note_rate_refusal(&ctx, "10.88.0.5".parse().unwrap(), Admit::RefusedSource).await;
+    assert!(
+        ctx.store.ban_rows().unwrap().is_empty(),
+        "an address inside the listed network got banned: {:?}",
+        ctx.store.ban_rows().unwrap()
+    );
+    assert_eq!(
+        ctx.store.offense_strikes().unwrap().get("10.88.0.5/32"),
+        Some(&1),
+        "the strike is still recorded"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn no_v6_auto_ban_covers_a_trusted_proxy() {
     // An IPv6 ban is a /64 or a /48, so a neighbour of the proxy would take
     // the proxy down with it.
