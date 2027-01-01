@@ -151,6 +151,188 @@ async fn oversize_post_is_413_and_empty_is_400() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn json_reply_has_the_exact_shape_and_works_end_to_end() {
+    let sv = serve(|_| {}).await;
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (st, h, body) = post(sv.port, b"json paste", "Accept: application/json\r\n");
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert_eq!(st, 200);
+    assert_eq!(h["content-type"], "application/json");
+    assert_eq!(h["cache-control"], "no-store");
+    let token = h["x-delete-token"].clone();
+    assert_eq!(token.len(), 32);
+
+    let body = String::from_utf8(body).unwrap();
+    let url = json_string_field(&body, "url");
+    let slug = url.rsplit('/').next().unwrap().to_string();
+    let raw_url = json_string_field(&body, "raw_url");
+    let json_token = json_string_field(&body, "delete_token");
+    let expires = json_expires_at(&body).parse::<i64>().unwrap();
+    let expected = format!(
+        "{{\"url\":\"https://t.local/{slug}\",\"raw_url\":\"https://t.local/raw/{slug}\",\"delete_token\":\"{token}\",\"expires_at\":{expires}}}\n"
+    );
+    assert_eq!(body, expected);
+    assert_eq!(json_token, token.as_str());
+
+    let retention = sv.ctx.config.retention_days as i64 * 86_400;
+    assert!(expires >= before + retention, "{expires} too early");
+    assert!(expires <= after + retention, "{expires} too late");
+
+    let (st, _, _) = get(sv.port, url.strip_prefix("https://t.local").unwrap());
+    assert_eq!(st, 200, "url opens the viewer");
+    let raw_path = raw_url.strip_prefix("https://t.local").unwrap();
+    let (st, _, raw) = get(sv.port, raw_path);
+    assert_eq!(st, 200);
+    assert_eq!(raw, b"json paste");
+
+    let (st, _, _) = delete_req(sv.port, &slug, Some(json_token));
+    assert_eq!(st, 200);
+    let (st, _, _) = get(sv.port, raw_path);
+    assert_eq!(st, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_expires_at_follows_ttl_and_burn_pastes_get_json() {
+    let sv = serve(|_| {}).await;
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (st, h, body) = post_accepting_json(sv.port, "/?ttl=10m", b"ten minutes");
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert_eq!(st, 200);
+    assert_eq!(h["content-type"], "application/json");
+    assert_eq!(h["cache-control"], "no-store");
+    let body = String::from_utf8(body).unwrap();
+    let expires = json_expires_at(&body).parse::<i64>().unwrap();
+    assert!(expires >= before + 600, "{expires} too early");
+    assert!(expires <= after + 600, "{expires} too late");
+    let url = json_string_field(&body, "url");
+    let slug = url.rsplit('/').next().unwrap().to_string();
+    let expected_raw = format!("https://t.local/raw/{slug}");
+    assert_eq!(json_string_field(&body, "raw_url"), expected_raw);
+    assert_eq!(
+        json_string_field(&body, "delete_token"),
+        h["x-delete-token"].as_str()
+    );
+
+    let (st, h, body) = post_accepting_json(sv.port, "/?burn=1", b"burn me");
+    assert_eq!(st, 200);
+    assert_eq!(h["content-type"], "application/json");
+    assert_eq!(h["cache-control"], "no-store");
+    let body = String::from_utf8(body).unwrap();
+    let url = json_string_field(&body, "url");
+    let raw_url = json_string_field(&body, "raw_url").to_string();
+    let prefix = format!(
+        "{{\"url\":\"{url}\",\"raw_url\":\"{raw_url}\",\"delete_token\":\"{}\",\"expires_at\":",
+        h["x-delete-token"]
+    );
+    assert!(body.starts_with(&prefix), "{body:?}");
+    let raw_path = raw_url.strip_prefix("https://t.local").unwrap();
+    let (st, _, raw) = get(sv.port, raw_path);
+    assert_eq!(st, 200);
+    assert_eq!(raw, b"burn me");
+    let (st, _, _) = get(sv.port, raw_path);
+    assert_eq!(st, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_matching_decides_between_json_and_plain() {
+    let sv = serve(|c| {
+        c.rate_burst = 100.0;
+        c.rate_per_minute = 600.0;
+    })
+    .await;
+    for accept in [
+        "Accept: application/json\r\n",
+        "Accept: text/plain, application/json\r\n",
+        "Accept: APPLICATION/JSON\r\n",
+        "Accept: application/json;q=0.9\r\n",
+        "Accept: text/plain\r\nAccept: application/json\r\n",
+        "Accept:  text/plain ,  application/json ; q=0.9 \r\n",
+    ] {
+        let (st, h, body) = post(sv.port, b"x", accept);
+        assert_eq!(st, 200, "{accept:?}");
+        assert_eq!(h["content-type"], "application/json", "{accept:?}");
+        assert_eq!(h["cache-control"], "no-store", "{accept:?}");
+        let body = String::from_utf8(body).unwrap();
+        assert!(
+            body.starts_with("{\"url\":\"https://t.local/"),
+            "{accept:?}: {body:?}"
+        );
+        assert!(body.ends_with("}\n"), "{accept:?}: {body:?}");
+    }
+    for accept in [
+        "",
+        "Accept: */*\r\n",
+        "Accept: text/plain\r\n",
+        "Accept: application/jsonx\r\n",
+        "Accept: x-application/json\r\n",
+        "Accept: application/*\r\n",
+    ] {
+        let (st, h, body) = post(sv.port, b"x", accept);
+        assert_eq!(st, 200, "{accept:?}");
+        assert_eq!(h["content-type"], "text/plain; charset=utf-8", "{accept:?}");
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.starts_with("https://t.local/"), "{accept:?}: {body:?}");
+        assert!(body.ends_with('\n'), "{accept:?}: {body:?}");
+    }
+
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", sv.port)).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    s.write_all(
+        b"POST / HTTP/1.0\r\nHost: t.local\r\nAccept: application/\xff\r\nContent-Length: 1\r\n\r\nx",
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    assert!(head.starts_with("HTTP/1.0 200"), "{head:?}");
+    assert!(
+        head.contains("content-type: text/plain; charset=utf-8"),
+        "{head:?}"
+    );
+    assert!(raw[split + 4..].starts_with(b"https://t.local/"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_accept_keeps_errors_plain_text() {
+    let sv = serve(|c| c.max_paste_bytes = 100).await;
+    let (st, h, body) = post(sv.port, b"", "Accept: application/json\r\n");
+    assert_eq!(st, 400);
+    assert_eq!(h["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(String::from_utf8_lossy(&body), "empty paste\n");
+
+    let (st, h, body) = post(sv.port, &[7u8; 200], "Accept: application/json\r\n");
+    assert_eq!(st, 413);
+    assert_eq!(h["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "paste too large (max 100 bytes)\n"
+    );
+
+    let (st, h, body) = post_accepting_json(sv.port, "/?ttl=banana", b"x");
+    assert_eq!(st, 400);
+    assert_eq!(h["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "bad ttl: use e.g. 90, 10m, 2h, 7d\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn post_rate_limit_and_xff_bucketing() {
     let sv = serve(|c| {
         c.rate_burst = 1.0;
@@ -665,6 +847,37 @@ fn post_path(
         ),
         body,
     )
+}
+
+fn post_accepting_json(
+    port: u16,
+    path: &str,
+    body: &[u8],
+) -> (u16, std::collections::HashMap<String, String>, Vec<u8>) {
+    request(
+        port,
+        &format!(
+            "POST {path} HTTP/1.0\r\nHost: t.local\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        ),
+        body,
+    )
+}
+
+fn json_string_field<'a>(body: &'a str, key: &str) -> &'a str {
+    let marker = format!("\"{key}\":\"");
+    let start = body.find(&marker).unwrap() + marker.len();
+    let rest = &body[start..];
+    let end = rest.find('"').unwrap();
+    &rest[..end]
+}
+
+fn json_expires_at(body: &str) -> &str {
+    let marker = "\"expires_at\":";
+    let start = body.find(marker).unwrap() + marker.len();
+    let rest = &body[start..];
+    let end = rest.find('}').unwrap();
+    &rest[..end]
 }
 
 fn delete_req(
