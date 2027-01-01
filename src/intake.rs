@@ -28,7 +28,8 @@ pub struct Ctx {
     pub conn_sem: Arc<Semaphore>,
     pub per_source: Mutex<HashMap<IpAddr, usize>>,
     pub violations: ViolationTracker,
-    /// `config.trusted_proxies`, parsed once for `http::client_ip`.
+    /// `config.trusted_proxies`, parsed once for `http::client_ip` and the
+    /// auto-ban exemption in `note_rate_refusal`.
     pub trusted_proxies: Vec<ipnet::IpNet>,
 }
 

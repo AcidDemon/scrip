@@ -220,10 +220,11 @@ is loopback or that it does not trust as the client. List only proxies you
 run. Anyone inside a listed network can put any client address they like in
 the header.
 
-Every proxy you list must write the address its own connection came from,
-either by appending it to `X-Forwarded-For` (nginx
-`$proxy_add_x_forwarded_for`) or by replacing the header with it. A proxy that
-passes a client's header on unchanged lets that client choose its address.
+Every proxy you list, but for the one exception at the end of this section,
+must write the address its own connection came from, either by appending it to
+`X-Forwarded-For` (nginx `$proxy_add_x_forwarded_for`) or by replacing the
+header with it. A proxy that passes a client's header on unchanged lets that
+client choose its address.
 scrip never bans a listed proxy automatically, so a proxy that sends no usable
 header does not take the site down, but it is still capped like a single
 source.
@@ -236,7 +237,12 @@ source, as they did before `trusted_proxies` existed. To tell them apart, the
 relay has to keep the source address, with sslh `--transparent` or the PROXY
 protocol towards the proxy. If you run two proxies of your own on one host,
 let the inner one pass the header on without adding an entry, or let the two
-talk over an address that is not loopback and list that address.
+talk over an address that is not loopback and list that address. The inner
+proxy of the first way is the one listed proxy that writes no entry: it is
+listed through loopback and passes on what the outer proxy wrote. In both
+cases, nothing but the outer proxy may reach the inner one, and nothing else
+may connect from the listed address. A relay that does would let its clients
+choose their address again.
 
 ## Logging
 
