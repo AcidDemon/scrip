@@ -63,7 +63,9 @@ code {
 #bar button:hover, #bar a:hover, #bar button:focus-visible, #bar a:focus-visible { opacity: 1; }
 #bar svg { width: 12px; height: 12px; flex: none; }
 #copy.done { opacity: 1; color: #7ee787; border-color: #7ee787; }
-#copy.failed { opacity: 1; color: #f85149; border-color: #f85149; }
+#copy.failed { opacity: 1; color: #ff7b72; border-color: #ff7b72; }
+body.light #copy.done { color: #116329; border-color: #116329; }
+body.light #copy.failed { color: #cf222e; border-color: #cf222e; }
 #copy.done svg, #copy.failed svg { display: none; }
 #wraptoggle.off, #linestoggle.off, #ansitoggle.off { opacity: 0.35; }
 #themepick {

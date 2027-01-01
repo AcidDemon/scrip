@@ -28,8 +28,10 @@ function contrast(a, b) {
   return (x + 0.05) / (y + 0.05);
 }
 
-// Every rule of view.css for "#c .ansi-…" or "body.light #c .ansi-…".
+// Every rule of view.css for "#c .ansi-…" or "body.light #c .ansi-…", and
+// for the copy button's answer "#copy.x" or "body.light #copy.x".
 const RULES = [];
+const COPY_RULES = [];
 const css = fs.readFileSync(path.join(__dirname, "../../assets/view.css"), "utf8");
 for (const [, selectors, body] of css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
   const decls = {};
@@ -38,12 +40,21 @@ for (const [, selectors, body] of css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(
     if (i > 0) decls[d.slice(0, i).trim()] = d.slice(i + 1).trim();
   }
   for (const selector of selectors.split(",")) {
-    const m = /^(body\.light )?#c ((?:\.ansi-[a-z0-9-]+)+)$/.exec(selector.trim());
-    if (!m) continue;
-    const light = m[1] !== undefined;
-    const classes = m[2].split(".").filter(Boolean);
-    const spec = [1, classes.length + (light ? 1 : 0), light ? 1 : 0];
-    RULES.push({ light, classes, spec, order: RULES.length, decls });
+    const sel = selector.trim();
+    const m = /^(body\.light )?#c ((?:\.ansi-[a-z0-9-]+)+)$/.exec(sel);
+    if (m) {
+      const light = m[1] !== undefined;
+      const classes = m[2].split(".").filter(Boolean);
+      const spec = [1, classes.length + (light ? 1 : 0), light ? 1 : 0];
+      RULES.push({ light, classes, spec, order: RULES.length, decls });
+      continue;
+    }
+    const copy = /^(body\.light )?#copy\.([a-z0-9-]+)$/.exec(sel);
+    if (copy) {
+      const light = copy[1] !== undefined;
+      const spec = [1, light ? 2 : 1, light ? 1 : 0];
+      COPY_RULES.push({ light, cls: copy[2], spec, order: COPY_RULES.length, decls });
+    }
   }
 }
 
@@ -58,6 +69,18 @@ function cascade(light, classes, prop) {
   for (const r of RULES) {
     if (r.light && !light) continue;
     if (!(prop in r.decls) || !r.classes.every((c) => classes.includes(c))) continue;
+    if (best === null || beats(r, best)) best = r;
+  }
+  return best === null ? undefined : best.decls[prop];
+}
+
+// The value the copy button gets for prop when it carries class cls, or
+// undefined. A light rule beats the dark one, as in a browser.
+function copyCascade(light, cls, prop) {
+  let best = null;
+  for (const r of COPY_RULES) {
+    if (r.light && !light) continue;
+    if (r.cls !== cls || !(prop in r.decls)) continue;
     if (best === null || beats(r, best)) best = r;
   }
   return best === null ? undefined : best.decls[prop];
@@ -210,4 +233,69 @@ test("inverse without colours reads at 4.5:1 or more", async () => {
     assert.deepEqual(s.classes, ["ansi-fg-rev", "ansi-bg-rev"]);
     assert.ok(contrast(s.text, s.back) >= 4.5, `${t.name}: ${s.text} on ${s.back}`);
   }
+});
+
+test("the copy button's answer reads on the bar in every theme, text and border", async () => {
+  const themes = await pickerThemes();
+  assert.ok(themes.length > 0, "the picker offers themes");
+  const low = [];
+  let checked = 0;
+  for (const theme of themes) {
+    const answers = [];
+    for (const copyFails of [false, true]) {
+      const seen = [];
+      for (const [how, copy] of [
+        ["the copy button", (page) => page.elements.copy.click()],
+        ["y", (page) => page.press("y")],
+      ]) {
+        const page = await openPaste({ body: "x", copyFails });
+        page.elements.themepick.value = theme.name;
+        page.elements.themepick.dispatch("change");
+        copy(page);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(
+          page.copied.length,
+          copyFails ? 0 : 1,
+          `${theme.name} (${how}): copy wrote ${page.copied.length} times`,
+        );
+        const button = page.elements.copy;
+        const classes = button.className.split(/\s+/).filter(Boolean);
+        assert.equal(
+          classes.length,
+          1,
+          `${theme.name} (${how}): copy button classes are ${JSON.stringify(button.className)}`,
+        );
+        const label = button.querySelector(".lbl").textContent;
+        assert.ok(label, `${theme.name} (${how}): copy button has no label`);
+        seen.push({
+          cls: classes[0],
+          label,
+          light: page.body.classList.contains("light"),
+          bg: page.elements.bar.style.background,
+        });
+      }
+      const [byButton, byKey] = seen;
+      assert.equal(byButton.cls, byKey.cls, `${theme.name}: the button and y give different classes`);
+      assert.equal(byButton.label, byKey.label, `${theme.name}: the button and y give different labels`);
+      assert.equal(byButton.light, theme.light, `${theme.name}: light class`);
+      assert.equal(byButton.bg, theme.bg, `${theme.name}: bar background`);
+      answers.push(byButton);
+    }
+    assert.notEqual(answers[0].cls, answers[1].cls, `${theme.name}: both answers have the same class`);
+    assert.notEqual(answers[0].label, answers[1].label, `${theme.name}: both answers have the same label`);
+    for (const { cls, label, light, bg } of answers) {
+      const color = copyCascade(light, cls, "color");
+      assert.ok(color, `${theme.name}: no color rule for #copy.${cls}`);
+      const border = copyCascade(light, cls, "border-color") || color;
+      const bad = [];
+      for (const [prop, value] of [["color", color], ["border-color", border]]) {
+        checked += 1;
+        const r = contrast(value, bg);
+        if (r < 4.5) bad.push(`${prop} ${value} is ${fmt(r)}`);
+      }
+      if (bad.length) low.push(`${theme.name}: "${label}" on ${bg}: ${bad.join(", ")}`);
+    }
+  }
+  assert.deepEqual(low, []);
+  assert.equal(checked, themes.length * 2 * 2);
 });
