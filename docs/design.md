@@ -27,7 +27,8 @@ plaintext and derives the key on every read.
 
 ## Structure
 
-One binary with subcommands: `scrip run`, `scrip ban`, `scrip rm`, `scrip gc`.
+One binary with subcommands: `scrip run`, `scrip ban`, `scrip rm`, `scrip gc` and
+`scrip stats` (counts and sizes from indexes, never a paste body).
 
 ```
         :9999 raw TCP ──► intake ──┐

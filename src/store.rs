@@ -109,6 +109,28 @@ CREATE TABLE IF NOT EXISTS offense (
 ) STRICT;
 ";
 
+/// What `scrip stats` reports: counts, sizes and timestamps, nothing that
+/// names a paste or a source.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Stats {
+    /// Every row, expired or not, as the quota counts them.
+    pub pastes: u64,
+    /// Body bytes plus ROW_OVERHEAD per row: the figure the quota is held to.
+    pub bytes: u64,
+    pub largest: Option<u64>,
+    pub oldest_created: Option<i64>,
+    pub newest_created: Option<i64>,
+    /// Live pastes that expire within the next 24 hours.
+    pub expiring_soon: u64,
+    /// Past their expiry, still on disk until the next sweep.
+    pub expired: u64,
+    /// Live burn pastes, which nobody has read yet.
+    pub unread_burns: u64,
+    /// Bans in force, and how many of them the auto-ban wrote.
+    pub bans: u64,
+    pub auto_bans: u64,
+}
+
 /// Outcome of `Store::make_room`: either the paste fits now (with what the
 /// eviction cost), or nothing old enough to evict remained and the caller
 /// must refuse the write.
@@ -150,7 +172,12 @@ impl Store {
         Store::migrate_source_key(&mut conn)?;
         Store::migrate_mapped_bans(&mut conn)?;
         Store::migrate_paste_options(&mut conn)?;
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS paste_source_key ON paste(source_key);")?;
+        // After the migrations: paste_burn names a column old databases lack.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS paste_source_key ON paste(source_key);
+             CREATE INDEX IF NOT EXISTS paste_created ON paste(created_at);
+             CREATE INDEX IF NOT EXISTS paste_burn ON paste(expires_at) WHERE burn = 1;",
+        )?;
         let total = real_total(&conn)?;
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
@@ -828,6 +855,29 @@ impl Store {
         }
     }
 
+    /// The numbers behind `scrip stats`, in one statement. Every paste
+    /// aggregate comes from an index, so no paste body is read however large
+    /// the table is; the plan test holds it to that.
+    pub fn stats(&self, now: i64) -> rusqlite::Result<Stats> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(STATS_SQL, params![now], |r| {
+            let count = |i| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
+            let pastes = count(0)?;
+            Ok(Stats {
+                pastes,
+                bytes: count(1)? + pastes * ROW_OVERHEAD,
+                largest: r.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u64),
+                oldest_created: r.get(3)?,
+                newest_created: r.get(4)?,
+                expiring_soon: count(5)?,
+                expired: count(6)?,
+                unread_burns: count(7)?,
+                bans: count(8)?,
+                auto_bans: count(9)?,
+            })
+        })
+    }
+
     /// Best-effort WAL checkpoint for the periodic sweep. Deleting a row
     /// zeroes its image in the main file, but in WAL mode the frames still
     /// holding the old body live on in scrip.db-wal until a TRUNCATE
@@ -867,6 +917,19 @@ impl Store {
 const COUNT48_SQL: &str = "SELECT COUNT(*) FROM paste
  WHERE ((source_key >= ?1 AND source_key < ?2) OR source_key = ?3)
    AND expires_at > unixepoch()";
+
+/// Shared with the query-plan test, which checks that no paste aggregate
+/// reads a table row. The auto-ban writes its reasons as "auto: ...".
+const STATS_SQL: &str = "SELECT n, total,
+   (SELECT MAX(size) FROM paste),
+   (SELECT MIN(created_at) FROM paste),
+   (SELECT MAX(created_at) FROM paste),
+   (SELECT COUNT(*) FROM paste WHERE expires_at > ?1 AND expires_at <= ?1 + 86400),
+   (SELECT COUNT(*) FROM paste WHERE expires_at <= ?1),
+   (SELECT COUNT(*) FROM paste WHERE burn = 1 AND expires_at > ?1),
+   (SELECT COUNT(*) FROM ban WHERE until IS NULL OR until > ?1),
+   (SELECT COUNT(*) FROM ban WHERE (until IS NULL OR until > ?1) AND reason LIKE 'auto:%')
+ FROM (SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS total FROM paste)";
 
 /// Extension-only ban upsert (see `Store::extend_ban` for the semantics),
 /// shared with the open-time migration that rewrites mapped rows.
@@ -972,6 +1035,33 @@ mod tests {
         assert!(server.join().unwrap() > 0);
         for r in opened {
             r.expect("open must wait for the server's commits");
+        }
+    }
+
+    #[test]
+    fn stats_query_plan_reads_no_paste_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("t.db")).unwrap();
+        let conn = s.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {STATS_SQL}"))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params![1_000_000], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let on_paste: Vec<&String> = plan
+            .iter()
+            .filter(|l| l.starts_with("SCAN paste") || l.starts_with("SEARCH paste"))
+            .collect();
+        assert_eq!(on_paste.len(), 7, "{plan:#?}");
+        for line in on_paste {
+            // A row read walks past the body to reach the later columns.
+            assert!(
+                line.contains("USING COVERING INDEX"),
+                "a stats query reads paste rows: {line}\n{plan:#?}"
+            );
         }
     }
 

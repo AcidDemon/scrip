@@ -227,6 +227,7 @@ nonzero exit, never a silent fallback to a default.
 ```sh
 scrip rm <slug or URL>                   # takedown
 scrip gc                                 # sweep expired pastes now
+scrip stats                              # what the instance holds
 scrip ban add 203.0.113.0/24 --purge     # ban, and delete their pastes
 scrip ban add 2001:db8::/32 --for 30d
 scrip ban add 198.51.100.7               # a bare address is its /32
@@ -238,6 +239,31 @@ scrip ban export | nft -f -              # push the list into the kernel
 Bans apply within `ban_reload_secs` without a restart. `--purge` deletes the
 ban target's pastes in the same transaction as the ban. Both operations
 succeed or roll back together.
+
+`scrip stats` prints one `name: value` pair per line, so `grep '^pastes:'`
+works in a script:
+
+```
+pastes: 412
+bytes: 38.2 MiB of 1 GiB (3.7 %)
+largest: 511 KiB
+oldest: 29d 4h
+newest: 12m 5s
+expire within 24h: 17
+expired: 3
+burn pastes: 2
+bans: 5 (4 automatic)
+database: 41.6 MiB, WAL 4 KiB
+```
+
+`bytes` counts every paste's body plus 128 bytes of row overhead, the same
+figure the quota is checked against. `expired` counts pastes past their
+expiry that the next sweep removes; they still count toward `pastes` and
+`bytes`. `burn pastes` counts the ones nobody has read yet, and `bans` counts
+the bans in force. On an empty instance `largest`, `oldest` and `newest` are
+left out. The output holds no slug, address or token, and ages are relative,
+so it can go into a bug report as it is. It is safe to run while the server
+is up.
 
 A bare IPv6 address means its /64, the range auto-bans use. When `ban rm`
 finds no exact match, it names any wider ban that covers the address and
