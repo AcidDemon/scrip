@@ -547,6 +547,128 @@ async fn only_rate_limit_refusals_feed_the_autoban_tracker() {
     assert!(rows[0].1.as_deref().unwrap_or("").contains("auto"));
 }
 
+/// A Ctx whose first rate refusal crosses the auto-ban threshold, with
+/// `trusted` as its list of proxies. No listener: note_rate_refusal is the
+/// whole path under test.
+fn autoban_ctx(trusted: &[&str]) -> (tempfile::TempDir, Arc<Ctx>) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        db_path: dir.path().join("t.db"),
+        base_url: "https://t.local".into(),
+        trusted_proxies: trusted.iter().map(|s| s.to_string()).collect(),
+        autoban_threshold: 1,
+        autoban_window_secs: 60,
+        autoban_minutes: 30,
+        ..Default::default()
+    };
+    let store = Store::open(&config.db_path).unwrap();
+    (dir, Arc::new(Ctx::new(config, store)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trusted_proxy_off_loopback_is_never_auto_banned() {
+    // Every fallback of client_ip charges the clients behind a proxy to the
+    // proxy. A ban on it, exported into nftables, drops the whole site.
+    let (_dir, ctx) = autoban_ctx(&["127.0.0.0/8", "::1/128", "10.89.0.2/32"]);
+    note_rate_refusal(&ctx, "10.89.0.2".parse().unwrap(), Admit::RefusedSource).await;
+    assert!(
+        ctx.store.ban_rows().unwrap().is_empty(),
+        "the trusted proxy got banned: {:?}",
+        ctx.store.ban_rows().unwrap()
+    );
+    assert_eq!(
+        ctx.store.offense_strikes().unwrap().get("10.89.0.2/32"),
+        Some(&1),
+        "the strike is still recorded"
+    );
+
+    note_rate_refusal(&ctx, "203.0.113.9".parse().unwrap(), Admit::RefusedSource).await;
+    let rows = ctx.store.ban_rows().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "203.0.113.9/32");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_v6_auto_ban_covers_a_trusted_proxy() {
+    // An IPv6 ban is a /64 or a /48, so a neighbour of the proxy would take
+    // the proxy down with it.
+    let (_dir, ctx) = autoban_ctx(&["2001:db8:1::2/128"]);
+    note_rate_refusal(
+        &ctx,
+        "2001:db8:1::99".parse().unwrap(),
+        Admit::RefusedSource,
+    )
+    .await;
+    assert!(
+        ctx.store.ban_rows().unwrap().is_empty(),
+        "the /64 of the trusted proxy got banned: {:?}",
+        ctx.store.ban_rows().unwrap()
+    );
+    assert_eq!(
+        ctx.store.offense_strikes().unwrap().get("2001:db8:1::/64"),
+        Some(&1)
+    );
+
+    // the aggregate tier names the /48 that holds the proxy
+    for i in 1..=scrip::policy::AGGREGATE_FACTOR {
+        let ip = format!("2001:db8:1:{i:x}::9").parse().unwrap();
+        note_rate_refusal(&ctx, ip, Admit::RefusedAggregate).await;
+    }
+    assert!(
+        ctx.store.ban_rows().unwrap().is_empty(),
+        "the /48 of the trusted proxy got banned: {:?}",
+        ctx.store.ban_rows().unwrap()
+    );
+    assert_eq!(
+        ctx.store.offense_strikes().unwrap().get("2001:db8:1::/48"),
+        Some(&1)
+    );
+
+    // a /64 outside it is banned as before
+    note_rate_refusal(
+        &ctx,
+        "2001:db8:2::99".parse().unwrap(),
+        Admit::RefusedSource,
+    )
+    .await;
+    let rows = ctx.store.ban_rows().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "2001:db8:2::/64");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fifth_sibling_stays_a_64_when_the_48_holds_a_trusted_proxy() {
+    let (_dir, ctx) = autoban_ctx(&["2001:db8:1:ff::2/128"]);
+    let until = now_epoch() + 3600;
+    for i in 1..=4 {
+        ctx.store
+            .extend_ban(
+                &format!("2001:db8:1:{i}::/64"),
+                Some("auto: rate abuse"),
+                Some(until),
+            )
+            .unwrap();
+    }
+    note_rate_refusal(
+        &ctx,
+        "2001:db8:1:5::9".parse().unwrap(),
+        Admit::RefusedSource,
+    )
+    .await;
+    let rows = ctx.store.ban_rows().unwrap();
+    assert!(
+        !rows.iter().any(|(cidr, _, _)| cidr == "2001:db8:1::/48"),
+        "the /48 of the trusted proxy got banned: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|(cidr, _, _)| cidr == "2001:db8:1:5::/64"),
+        "the fifth /64 must still be banned: {rows:?}"
+    );
+    assert!(!ctx
+        .bans
+        .is_banned("2001:db8:1:ff::2".parse().unwrap(), now_epoch()));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rotating_64s_inside_one_48_still_earns_a_ban() {
     // The aggregate tier is what refuses an attacker who rotates /64s: each

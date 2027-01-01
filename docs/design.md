@@ -215,8 +215,11 @@ a local client) and is exempt from the connection cap, and is never a ban
 target: a missing forwarded header would otherwise cap the whole site at one
 source's budget, or ban the proxy on its own behalf. Its strikes are still
 recorded, so a misconfigured proxy is visible in the journal and in the
-`offense` table. A trusted proxy on any other address has neither exemption:
-if it sends no forwarded header, its own address is the source.
+`offense` table. No automatic ban covers a trusted proxy on any other address
+either: no ban row is written for a network, /32, /64 or /48, that shares an
+address with `trusted_proxies`, and a /64 is not promoted to a /48 that holds
+one. The strike is still recorded. The connection cap still applies to such a
+proxy: if it sends no forwarded header, its own address is the source.
 
 ## Banlist
 
