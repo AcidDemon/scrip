@@ -48,6 +48,16 @@
       if (typeof name !== "string" || !/^[a-z0-9]{1,12}$/.test(name)) return "txt";
       return Object.prototype.hasOwnProperty.call(EXT, name) ? EXT[name] : "txt";
     },
+    // The text without carriage returns. The HTML parser turns a "\r" into a
+    // line break when wrapLines writes markup, adding rows the paste has no line.
+    pageText: function (text) {
+      return text.replace(/\r/g, "");
+    },
+    // Text that draws nothing: empty, or only form feeds. Form feeds have no
+    // height, so a row holding only them collapses without a newline.
+    drawsNothing: function (text) {
+      return /^\f*$/.test(text);
+    },
     loadErrorText: function (status) {
       if (typeof status === "string") status = Number(status);
       if (typeof status !== "number" || !Number.isInteger(status) ||
@@ -212,7 +222,8 @@
   var ansi = typeof ScripAnsi === "object" && ScripAnsi ? ScripAnsi : null;
   var ansiBtn = document.getElementById("ansitoggle");
   var hasAnsi = false;
-  // What the page shows and copy copies: raw without escape sequences.
+  // What copy copies: raw without escape sequences. The page drops the
+  // carriage returns.
   var shown = "";
   // The runs of ansi.js when the paste can be shown in colour, else null.
   var runs = null;
@@ -411,6 +422,7 @@
       // an empty block serializes to nothing on copy; a real newline inside
       // keeps blank lines present in selections
       var body = line === "" ? "\n" : prefix + line + suffix;
+      if (line !== "" && lib.drawsNothing(line.replace(/<[^>]*>/g, ""))) body += "\n";
       return '<span class="line">' + body + "</span>";
     });
     // blocks break lines visually and copy as newlines; a joining "\n"
@@ -442,11 +454,10 @@
     lines.forEach(function (line) {
       var el = document.createElement("span");
       el.className = "line";
-      // A CRLF paste leaves "\r" at the end of each line. Chromium draws
-      // "\r" and "\f" as nothing, so a block holding only those is zero
-      // pixels tall; a newline keeps it one row, as for an empty line.
-      var text = line.replace(/\r+$/, "");
-      el.textContent = /^[\f\r]*$/.test(text) ? text + "\n" : text;
+      // Chromium draws "\f" as nothing, so a block holding only form feeds
+      // is zero pixels tall; a newline keeps it one row, as for an empty line.
+      var text = lib.pageText(line);
+      el.textContent = lib.drawsNothing(text) ? text + "\n" : text;
       frag.appendChild(el);
     });
     c.textContent = "";
@@ -476,7 +487,7 @@
       if (!row) startRow();
       var text = run.text;
       var nl = text.charCodeAt(text.length - 1) === 10;
-      text = (nl ? text.slice(0, -1) : text).replace(/\r/g, "");
+      text = lib.pageText(nl ? text.slice(0, -1) : text);
       if (text) {
         var el = document.createElement("span");
         var look = lib.ansiLook(run.style);
@@ -485,7 +496,7 @@
         if (look.background) el.style.backgroundColor = look.background;
         el.textContent = text;
         row.appendChild(el);
-        if (/[^\f]/.test(text)) drawn = true;
+        if (!lib.drawsNothing(text)) drawn = true;
       }
       if (nl) endRow();
     });
@@ -529,7 +540,7 @@
 
   function render() {
     c.className = "";
-    c.textContent = shown;
+    c.textContent = lib.pageText(shown);
     // Clear highlight.js's marker so it can highlight again after a language change.
     delete c.dataset.highlighted;
     // Trailing newline trimmed first, or the count is one ahead of the rows

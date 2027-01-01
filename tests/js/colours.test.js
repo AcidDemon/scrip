@@ -412,14 +412,14 @@ test("a paste without escape sequences shows no button and behaves as before", a
   const body = "fn main() {}\n\tlet x = 1;\r\n";
   const page = await openPaste({ body });
   assert.equal(page.elements.ansitoggle.hidden, true);
-  assert.deepEqual(page.highlighted, [body]);
+  assert.deepEqual(page.highlighted, [body.replace(/\r/g, "")]);
   assert.equal(
     page.elements.c.innerHTML,
-    '<span class="line">fn main() {}</span><span class="line">\tlet x = 1;\r</span>',
+    '<span class="line">fn main() {}</span><span class="line">\tlet x = 1;</span>',
   );
   assert.equal(page.elements.facts.textContent, "26 B · 2 lines");
   page.press("c");
-  assert.deepEqual(page.highlighted, [body], "c does nothing");
+  assert.deepEqual(page.highlighted, [body.replace(/\r/g, "")], "c does nothing");
   page.press("y");
   assert.deepEqual(page.copied, [body]);
   assert.equal(page.elements.langpick.hidden, false);

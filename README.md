@@ -113,6 +113,9 @@ range: the URL becomes `#L7-L9` and opens scrolled there. The bar also carries
 soft wrap, line numbers, raw, download, copy, and seven themes. Keys: `y` copy,
 `r` raw, `d` download, `w` wrap, `l` line numbers.
 
+Line numbers count line feeds, as `sed -n` and `grep -n` do on the raw paste.
+The page leaves carriage returns out, while copy, raw and download keep them.
+
 A paste with ANSI escape sequences, such as the colour codes that `cargo`,
 `ls --color=always` and many test runners print, opens in colour with
 highlighting off. The colours button in the bar, or `c`, switches to plain
