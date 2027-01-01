@@ -93,9 +93,11 @@ async function pickerThemes() {
 
 const fmt = (r) => r.toFixed(2);
 
-test("the picker offers seven themes, dark and light, each with its colours", async () => {
+test("the picker offers sixteen themes, dark and light, each with its colours", async () => {
   const themes = await pickerThemes();
-  assert.equal(themes.length, 7);
+  assert.equal(themes.length, 16);
+  assert.equal(themes.filter((t) => !t.light).length, 13);
+  assert.equal(themes.filter((t) => t.light).length, 3);
   assert.deepEqual([...new Set(themes.map((t) => t.light))].sort(), [false, true]);
   for (const t of themes) {
     luminance(t.bg);

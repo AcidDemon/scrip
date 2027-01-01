@@ -110,7 +110,7 @@ paste also sends `X-Scrip-Burn: 1`.
 
 Click a line number to link to that line, shift-click a second to select a
 range: the URL becomes `#L7-L9` and opens scrolled there. The bar also carries
-soft wrap, line numbers, raw, download, copy, and seven themes. Keys: `y` copy,
+soft wrap, line numbers, raw, download, copy, and sixteen themes. Keys: `y` copy,
 `r` raw, `d` download, `w` wrap, `l` line numbers.
 
 A paste with ANSI escape sequences, such as the colour codes that `cargo`,
@@ -365,3 +365,5 @@ wire protocol and the reasoning behind the limits.
 ## License
 
 MIT.
+
+Vendored third-party files and their licences are listed in [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

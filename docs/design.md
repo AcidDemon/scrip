@@ -356,6 +356,13 @@ This origin serves anonymous hostile content, so the viewer is built defensively
 highlight.js and its themes are embedded in the binary with `include_str!`, so
 the viewer pulls nothing from a CDN and the CSP can stay this tight.
 
+Sixteen themes are in the picker: the original seven and nine more, all dark.
+Six of the nine new ones are upstream files and three are built from
+highlight.js's base16 template and a base16 scheme, Rosé Pine among them
+because highlight.js's own file draws plain text in #6e6a86 on #191724, at
+3.42:1. `THIRD-PARTY-LICENSES.md` has the source, licence and checksum of
+every vendored file.
+
 A paste with ANSI escape sequences is shown in colour. `assets/ansi.js` reads
 the paste in one pass and knows nothing of the page. SGR sequences set
 foreground, background, bold, dim, italic, underline and inverse. Every other
