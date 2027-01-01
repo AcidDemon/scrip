@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/AcidDemon/scrip/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/AcidDemon/scrip/ci.yml?branch=main&style=flat-square&label=ci&color=1f9e8f"></a>
   <a href="LICENSE"><img alt="MIT licensed" src="https://img.shields.io/badge/license-MIT-1f9e8f?style=flat-square"></a>
-  <img alt="Rust 1.85+" src="https://img.shields.io/badge/rust-1.85%2B-1f9e8f?style=flat-square">
+  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-1.89%2B-1f9e8f?style=flat-square">
   <img alt="SQLite storage" src="https://img.shields.io/badge/storage-SQLite-1f9e8f?style=flat-square">
   <img alt="alpha" src="https://img.shields.io/badge/status-alpha-f0a03c?style=flat-square">
 </p>
