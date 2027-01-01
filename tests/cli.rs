@@ -412,3 +412,239 @@ fn an_empty_ban_list_says_so_on_stderr() {
     assert_eq!(out, "", "scripts read stdout");
     assert_eq!(err, "no bans\n");
 }
+
+/// A config that pins the quota, so the share of it is known. The test
+/// machine's /etc/scrip/scrip.toml, if any, stays out of it.
+fn quota_config(dir: &std::path::Path) -> String {
+    let path = dir.join("scrip.toml");
+    std::fs::write(&path, "quota_bytes = 16777216\n").unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+/// The last line depends on SQLite's page layout, so it is checked against
+/// the files themselves.
+fn database_line(db: &std::path::Path) -> String {
+    let wal = std::fs::metadata(format!("{}-wal", db.display())).unwrap();
+    format!(
+        "database: {}, WAL {}",
+        scrip::cli_util::human_bytes(std::fs::metadata(db).unwrap().len()),
+        scrip::cli_util::human_bytes(wal.len())
+    )
+}
+
+#[test]
+fn stats_on_an_empty_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("c.db");
+    let _s = seed(&db);
+    let (ok, out, err) = scrip(&["stats", "--config", &quota_config(dir.path())], &db);
+    assert!(ok, "{err}");
+    assert_eq!(err, "");
+    let expect = [
+        "pastes: 0",
+        "bytes: 0 KiB of 16 MiB (0.0 %)",
+        "expire within 24h: 0",
+        "expired: 0",
+        "burn pastes: 0",
+        "bans: 0",
+        &database_line(&db),
+    ];
+    assert_eq!(out.lines().collect::<Vec<_>>(), expect, "{out}");
+}
+
+#[test]
+fn stats_counts_what_the_database_holds_and_names_none_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("c.db");
+    let s = seed(&db);
+    let now = scrip::intake::now_epoch();
+    let day = 86_400;
+    let paste = |slug: &str, size: usize, ip, age: i64, left: i64, burn, token: Option<&[u8]>| {
+        s.insert_paste_opts(scrip::store::NewPaste {
+            slug,
+            body: &vec![b'x'; size],
+            source_ip: ip,
+            created_at: now - age,
+            expires_at: now + left,
+            burn,
+            delete_token_hash: token,
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    // Ages sit mid-unit, so the seconds the binary takes to start cannot
+    // tip one over into the next.
+    let token = scrip::crypto::token();
+    let id = scrip::crypto::token_id(&token);
+    let del = scrip::crypto::token();
+    let del_hash = scrip::crypto::token_id(&del);
+    let oldest = 29 * day + 4 * 3_600 + 30 * 60;
+    paste(&id, 1_572_864, "203.0.113.9", oldest, 30 * day, false, None);
+    paste(
+        "newest01",
+        2_048,
+        "2001:db8:7:8::1",
+        5 * 3_600 + 30 * 60,
+        10 * day,
+        false,
+        Some(del_hash.as_bytes()),
+    );
+    paste(
+        "burnpst1",
+        100,
+        "198.51.100.23",
+        2 * day,
+        20 * day,
+        true,
+        None,
+    );
+    paste("soonpst1", 100, "192.0.2.77", 10 * day, 3_600, false, None);
+    paste("deadpst1", 100, "192.0.2.78", 20 * day, -60, false, None);
+    s.add_ban("198.51.100.0/24", Some("spam"), None).unwrap();
+    s.add_ban(
+        "2001:db8:1:2::/64",
+        Some("auto: rate abuse"),
+        Some(now + 1_800),
+    )
+    .unwrap();
+    s.add_ban("192.0.2.0/24", Some("auto: rate abuse"), Some(10))
+        .unwrap(); // lapsed
+    s.record_offense("2001:db8:1:2::/64", now).unwrap();
+
+    let (ok, out, err) = scrip(&["stats", "--config", &quota_config(dir.path())], &db);
+    assert!(ok, "{err}");
+    assert_eq!(err, "");
+    // 1_572_864 + 2_048 + 3 * 100 body bytes, plus 5 * 128 row overhead, is
+    // 1_575_852 bytes: 1.50 MiB, 9.39 % of 16 MiB.
+    let expect = [
+        "pastes: 5",
+        "bytes: 1.5 MiB of 16 MiB (9.4 %)",
+        "largest: 1.5 MiB",
+        "oldest: 29d 4h",
+        "newest: 5h 30m",
+        "expire within 24h: 1",
+        "expired: 1",
+        "burn pastes: 1",
+        "bans: 2 (1 automatic)",
+        &database_line(&db),
+    ];
+    assert_eq!(out.lines().collect::<Vec<_>>(), expect, "{out}");
+    for secret in [
+        id.as_str(),
+        &token,
+        &del,
+        &del_hash,
+        "newest01",
+        "burnpst1",
+        "soonpst1",
+        "deadpst1",
+        "203.0.113",
+        "198.51.100",
+        "192.0.2",
+        "2001:db8",
+        "spam",
+        "auto:",
+    ] {
+        assert!(!out.contains(secret), "{secret} in:\n{out}");
+    }
+}
+
+#[test]
+fn stats_opens_a_database_from_before_the_migrations() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("old.db");
+    {
+        // The first schema: no source_key, no burn, no token, no ended.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE paste (
+              slug       TEXT    PRIMARY KEY,
+              body       BLOB    NOT NULL,
+              size       INTEGER NOT NULL,
+              created_at INTEGER NOT NULL,
+              expires_at INTEGER NOT NULL,
+              source_ip  TEXT,
+              hits       INTEGER NOT NULL DEFAULT 0
+            ) STRICT;
+            CREATE TABLE ban (cidr TEXT PRIMARY KEY, reason TEXT, until INTEGER) STRICT;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO paste (slug, body, size, created_at, expires_at, source_ip)
+             VALUES ('oldslug1', x'61', 1, ?1, ?2, '203.0.113.5')",
+            [scrip::intake::now_epoch() - 90_000, far()],
+        )
+        .unwrap();
+    }
+    let (ok, out, err) = scrip(&["stats", "--config", &quota_config(dir.path())], &db);
+    assert!(ok, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "pastes: 1", "{out}");
+    assert!(lines.contains(&"oldest: 1d 1h"), "{out}");
+    assert!(lines.contains(&"burn pastes: 0"), "{out}");
+}
+
+#[test]
+fn stats_on_an_unreadable_database_fails_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.db");
+    let (ok, out, err) = scrip(&["stats"], &missing);
+    assert!(!ok);
+    assert_eq!(out, "");
+    assert!(err.starts_with("scrip: no database at"), "{err}");
+    assert!(!missing.exists(), "stats must not create the database");
+
+    let garbage = dir.path().join("garbage.db");
+    std::fs::write(&garbage, vec![0x5a; 8192]).unwrap();
+    let (ok, out, err) = scrip(&["stats"], &garbage);
+    assert!(!ok);
+    assert_eq!(out, "");
+    assert!(err.starts_with("scrip: open db"), "{err}");
+}
+
+/// The server holds the database open the whole time. `scrip stats` run in
+/// a loop while uploads commit must neither fail nor hold an upload up.
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_runs_beside_a_running_server() {
+    const UPLOADS: usize = 40;
+    let sv = support::serve(|c| {
+        c.rate_per_minute = 6000.0;
+        c.rate_burst = 1000.0;
+    })
+    .await;
+    let db = sv.ctx.config.db_path.clone();
+    let (st, _, _) = support::post(sv.port, b"first", "");
+    assert_eq!(st, 200);
+
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stats = {
+        let (db, done) = (db.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut runs = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) || runs.is_empty() {
+                runs.push(scrip(&["stats"], &db));
+            }
+            runs
+        })
+    };
+    let mut slowest = std::time::Duration::ZERO;
+    for i in 1..UPLOADS {
+        let started = std::time::Instant::now();
+        let (st, _, body) = support::post(sv.port, format!("paste {i}").as_bytes(), "");
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+        slowest = slowest.max(started.elapsed());
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Well under the 5 s busy timeout an upload would spend waiting on a lock.
+    assert!(
+        slowest < std::time::Duration::from_millis(2500),
+        "an upload waited {slowest:?}"
+    );
+    for (ok, out, err) in stats.join().unwrap() {
+        assert!(ok, "{err}");
+        assert!(out.starts_with("pastes: "), "{out}");
+    }
+    let (ok, out, err) = scrip(&["stats"], &db);
+    assert!(ok, "{err}");
+    assert!(out.starts_with(&format!("pastes: {UPLOADS}\n")), "{out}");
+}
