@@ -297,11 +297,96 @@ async fn landing_page_substitutes_base_url() {
     assert!(body.contains("512 KiB"), "max_paste_bytes: {body:?}");
     assert!(body.contains("30 days"), "retention_days: {body:?}");
     assert!(body.contains("encryption off"), "encrypt_at_rest: {body:?}");
+    assert!(
+        body.contains("journalctl -u nginx -n 200 | nc -N t.local 9999"),
+        "{body:?}"
+    );
+    assert!(body.contains("scrip() { nc -N t.local 9999; }"), "{body:?}");
+    assert!(
+        !body.contains("nc t.local"),
+        "netcat command without -N: {body:?}"
+    );
+    assert!(body.contains("after 5 s of silence"), "{body:?}");
     // Shell examples contain braces; match the full template placeholder shape.
     assert_eq!(
         unsubstituted(&body),
         Vec::<String>::new(),
         "unsubstituted placeholders"
+    );
+
+    // The built-in defaults point at localhost:8080 and TCP port 9999.
+    let defaults = serve(|c| c.base_url = "http://localhost:8080".into()).await;
+    let (st, _, body) = get(defaults.port, "/");
+    assert_eq!(st, 200);
+    let body = String::from_utf8(body).unwrap();
+    assert!(
+        body.contains("journalctl -u nginx -n 200 | nc -N localhost 9999"),
+        "{body:?}"
+    );
+    assert!(
+        body.contains("scrip() { nc -N localhost 9999; }"),
+        "{body:?}"
+    );
+    assert!(
+        !body.contains("nc localhost"),
+        "netcat command without -N: {body:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn landing_page_uses_the_listener_port() {
+    let sv = serve(|c| c.listen_tcp = vec!["127.0.0.1:7777".parse().unwrap()]).await;
+    let (st, _, body) = get(sv.port, "/");
+    assert_eq!(st, 200);
+    let body = String::from_utf8(body).unwrap();
+    assert!(
+        body.contains("journalctl -u nginx -n 200 | nc -N t.local 7777"),
+        "{body:?}"
+    );
+    assert!(body.contains("scrip() { nc -N t.local 7777; }"), "{body:?}");
+    assert!(!body.contains("9999"), "{body:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn landing_page_prefers_public_tcp_port() {
+    let sv = serve(|c| {
+        c.listen_tcp = vec!["127.0.0.1:7777".parse().unwrap()];
+        c.public_tcp_port = Some(443);
+    })
+    .await;
+    let (st, _, body) = get(sv.port, "/");
+    assert_eq!(st, 200);
+    let body = String::from_utf8(body).unwrap();
+    assert!(
+        body.contains("journalctl -u nginx -n 200 | nc -N t.local 443"),
+        "{body:?}"
+    );
+    assert!(body.contains("scrip() { nc -N t.local 443; }"), "{body:?}");
+    assert!(!body.contains("7777"), "{body:?}");
+}
+
+#[test]
+fn landing_template_has_no_hardcoded_tcp_port() {
+    let tpl =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/index.html")).unwrap();
+    assert!(!tpl.contains("9999"), "hard-coded port in landing template");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn landing_copy_commands_match_the_visible_text() {
+    let sv = serve(|_| {}).await;
+    let (st, _, body) = get(sv.port, "/");
+    assert_eq!(st, 200);
+    let body = String::from_utf8(body).unwrap();
+    let cmds = copy_commands(&body);
+    assert!(!cmds.is_empty(), "{body:?}");
+    for (cmd, visible) in &cmds {
+        assert_eq!(cmd, visible, "data-cmd and visible command differ");
+    }
+    assert!(
+        cmds.iter()
+            .any(|(cmd, _)| cmd == "journalctl -u nginx -n 200 | nc -N t.local 9999"),
+        "netcat copy command: {cmds:?}"
     );
 }
 
@@ -318,6 +403,47 @@ fn unsubstituted(body: &str) -> Vec<String> {
             .unwrap_or(0);
         if len > 0 && rest.get(len) == Some(&b'}') {
             out.push(body[i..=i + len + 1].to_string());
+        }
+    }
+    out
+}
+
+/// Every `<pre>` that carries a `data-cmd` attribute, as (attribute, visible text).
+fn copy_commands(body: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = rest.find("<pre ") {
+        let tag_start = &rest[pos..];
+        let Some(tag_end) = tag_start.find('>') else {
+            break;
+        };
+        let tag = &tag_start[..=tag_end];
+        let content_start = pos + tag_end + 1;
+        let Some(close) = rest[content_start..].find("</pre>") else {
+            break;
+        };
+        let content_end = content_start + close;
+        if let Some((_, after_attr)) = tag.split_once("data-cmd=\"") {
+            let Some((cmd, _)) = after_attr.split_once('"') else {
+                break;
+            };
+            let visible = strip_tags(&rest[content_start..content_end]);
+            out.push((cmd.to_string(), visible));
+        }
+        rest = &rest[content_end + "</pre>".len()..];
+    }
+    out
+}
+
+fn strip_tags(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
         }
     }
     out

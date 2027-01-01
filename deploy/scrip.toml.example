@@ -10,6 +10,8 @@ db_path = "/var/lib/scrip/scrip.db"
 # StartLimitIntervalSec=0 turns that into an endless crash loop.
 #listen_tcp = ["[::]:9999", "0.0.0.0:9999"]
 #listen_http = ["127.0.0.1:8080"]
+# Set when a NAT or load balancer maps another public port to listen_tcp.
+#public_tcp_port = 9999
 #max_paste_bytes = 524288
 #quota_bytes = 1073741824
 #retention_days = 30
