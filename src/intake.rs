@@ -12,7 +12,9 @@ use crate::policy::{
     escalated_minutes, source_key, source_key48, Admit, BanList, RateLimiter, ViolationTracker,
     AGGREGATE_FACTOR,
 };
-use crate::protocol::{probe_kind, read_paste, EndReason, ReadOutcome};
+use crate::protocol::{
+    probe_kind, read_paste, read_proxy_header, EndReason, ProxyRead, ReadOutcome,
+};
 use crate::slug::{random_base36, SLUG_LEN};
 use crate::store::{NewPaste, RoomOutcome, Store, ROW_OVERHEAD};
 
@@ -28,9 +30,12 @@ pub struct Ctx {
     pub conn_sem: Arc<Semaphore>,
     pub per_source: Mutex<HashMap<IpAddr, usize>>,
     pub violations: ViolationTracker,
-    /// `config.trusted_proxies`, parsed once for `http::client_ip` and the
-    /// auto-ban exemption in `note_rate_refusal`.
+    /// `config.trusted_proxies`, parsed once for `http::client_ip`, the
+    /// PROXY protocol on the TCP door, and the auto-ban exemption in
+    /// `note_rate_refusal`.
     pub trusted_proxies: Vec<ipnet::IpNet>,
+    /// When a missing or bad PROXY protocol header was last logged.
+    pub proxy_warned: Mutex<Option<std::time::Instant>>,
 }
 
 impl Ctx {
@@ -46,6 +51,7 @@ impl Ctx {
             conn_sem: Arc::new(Semaphore::new(config.max_conns)),
             per_source: Mutex::new(HashMap::new()),
             violations: ViolationTracker::new(),
+            proxy_warned: Mutex::new(None),
             slugs: Box::new(|| random_base36(SLUG_LEN)),
             store,
             config,
@@ -628,7 +634,64 @@ pub async fn store_paste(
     StoreOutcome::Error
 }
 
-async fn handle(mut stream: TcpStream, ip: IpAddr, ctx: Arc<Ctx>) {
+/// The most a PROXY protocol header may take to arrive.
+const PROXY_HEADER_LIMIT: Duration = Duration::from_secs(5);
+
+/// The header's own limit: five seconds, or the idle timeout if shorter.
+fn proxy_header_limit(idle: Duration) -> Duration {
+    PROXY_HEADER_LIMIT.min(idle)
+}
+
+/// Logs a connection dropped for its PROXY protocol header, at most once in
+/// ten seconds, like the connection cap in `accept_loop`.
+fn warn_proxy_header(ctx: &Ctx, peer: IpAddr, read: &ProxyRead) {
+    let why = match read {
+        ProxyRead::TimedOut => "no PROXY protocol header arrived in time",
+        ProxyRead::Truncated => "it closed inside its PROXY protocol header",
+        _ => "it did not start with a valid PROXY protocol header",
+    };
+    let now = std::time::Instant::now();
+    {
+        let mut last = ctx.proxy_warned.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(10)) {
+            return;
+        }
+        *last = Some(now);
+    }
+    tracing::warn!(
+        "closed a TCP connection from {} without a reply: {why}. With tcp_proxy_protocol \
+         on, a peer in trusted_proxies must start each connection with a PROXY protocol header",
+        log_source(ctx.config.log_mode(), peer)
+    );
+}
+
+async fn handle(mut stream: TcpStream, peer: IpAddr, ctx: Arc<Ctx>) {
+    let started = tokio::time::Instant::now();
+    // Bytes that came in with the PROXY header and belong to the paste.
+    let mut early = Vec::new();
+    let ip =
+        if ctx.config.tcp_proxy_protocol && ctx.trusted_proxies.iter().any(|n| n.contains(&peer)) {
+            let limit = proxy_header_limit(Duration::from_secs(ctx.config.idle_timeout_secs));
+            match read_proxy_header(&mut stream, limit).await {
+                Ok(ProxyRead::Header { source, rest }) => {
+                    early = rest;
+                    source.unwrap_or(peer)
+                }
+                // Connected and closed, as a plain TCP health check does.
+                Ok(ProxyRead::Closed) => return,
+                Ok(bad) => {
+                    warn_proxy_header(&ctx, peer, &bad);
+                    return;
+                }
+                Err(e) => {
+                    tracing::debug!("read from {}: {e}", log_source(ctx.config.log_mode(), peer));
+                    return;
+                }
+            }
+        } else {
+            peer
+        };
+
     // Policy order: ban, rate, size (inside the read), probe, quota.
     if ctx.bans.is_banned(ip, now_epoch()) {
         return; // banned sources get silence, not a protocol
@@ -648,11 +711,14 @@ async fn handle(mut stream: TcpStream, ip: IpAddr, ctx: Arc<Ctx>) {
     }
 
     let cap = ctx.config.max_paste_bytes as usize;
+    // The total deadline counts from the accept, header time included.
+    let total =
+        Duration::from_secs(ctx.config.total_deadline_secs).saturating_sub(started.elapsed());
     let outcome = match read_paste(
-        &mut stream,
+        &mut (&early[..]).chain(&mut stream),
         cap,
         Duration::from_secs(ctx.config.idle_timeout_secs),
-        Duration::from_secs(ctx.config.total_deadline_secs),
+        total,
     )
     .await
     {
@@ -705,6 +771,14 @@ async fn handle(mut stream: TcpStream, ip: IpAddr, ctx: Arc<Ctx>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_header_limit_is_five_seconds_or_the_idle_timeout() {
+        let s = Duration::from_secs;
+        assert_eq!(proxy_header_limit(s(1)), s(1));
+        assert_eq!(proxy_header_limit(s(5)), s(5));
+        assert_eq!(proxy_header_limit(s(30)), s(5));
+    }
 
     #[test]
     fn log_source_follows_the_knob_too() {

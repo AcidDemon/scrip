@@ -10,6 +10,8 @@ struct Server {
     port: u16,
     http_port: u16,
     _dir: tempfile::TempDir,
+    /// stdout lines after the startup lines, for tests that read the log.
+    logs: mpsc::Receiver<String>,
 }
 
 impl Drop for Server {
@@ -83,6 +85,7 @@ fn start_raw(config_body: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> S
         port: 0,
         http_port: 0,
         _dir: dir,
+        logs: rx,
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     // Two startup lines to catch: "http listening on 127.0.0.1:PORT" and
@@ -90,7 +93,8 @@ fn start_raw(config_body: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> S
     // since the plain TCP pattern is a substring of the HTTP line.
     while sv.port == 0 || sv.http_port == 0 {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let line = rx
+        let line = sv
+            .logs
             .recv_timeout(remaining)
             .expect("server never reported listening");
         if let Some(rest) = line.split("http listening on 127.0.0.1:").nth(1) {
@@ -939,4 +943,277 @@ fn encrypted_nc_paste_replies_one_token_line_and_reads_back() {
     let (st, _, body) = http_get(sv.http_port, &format!("/raw/{token}"));
     assert_eq!(st, 200);
     assert_eq!(body, b"enc over nc");
+}
+
+// PROXY protocol on the TCP door. The test client connects from loopback,
+// which the default trusted_proxies list holds, so with the option on it
+// plays the proxy and names any client it likes in the header.
+
+const PROXY_ON: &str = "tcp_proxy_protocol = true\n";
+
+fn proxy_v1(src: &str) -> Vec<u8> {
+    format!("PROXY TCP4 {src} 192.0.2.10 40000 9999\r\n").into_bytes()
+}
+
+fn proxy_v2(src: &str) -> Vec<u8> {
+    let mut h = b"\r\n\r\n\0\r\nQUIT\n\x21".to_vec();
+    match src.parse::<std::net::IpAddr>().unwrap() {
+        std::net::IpAddr::V4(a) => {
+            h.extend_from_slice(b"\x11\x00\x0c");
+            h.extend_from_slice(&a.octets());
+            h.extend_from_slice(&[192, 0, 2, 10]);
+        }
+        std::net::IpAddr::V6(a) => {
+            h.extend_from_slice(b"\x21\x00\x24");
+            h.extend_from_slice(&a.octets());
+            h.extend_from_slice(
+                &"2001:db8::10"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets(),
+            );
+        }
+    }
+    h.extend_from_slice(&40000u16.to_be_bytes());
+    h.extend_from_slice(&9999u16.to_be_bytes());
+    h
+}
+
+fn cat(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+
+/// Like `paste`, with a pause after each write so each reaches the server
+/// as its own segment.
+fn paste_in_writes(port: u16, parts: &[&[u8]]) -> String {
+    let mut s = connect(port);
+    for p in parts {
+        s.write_all(p).unwrap();
+        s.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = s.shutdown(Shutdown::Write);
+    let mut reply = String::new();
+    let _ = s.read_to_string(&mut reply);
+    reply
+}
+
+fn source_ip(server: &Server, slug: &str) -> String {
+    let conn = rusqlite::Connection::open(server._dir.path().join("e2e.db")).unwrap();
+    conn.query_row("SELECT source_ip FROM paste WHERE slug = ?1", [slug], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+fn paste_count(server: &Server) -> i64 {
+    let conn = rusqlite::Connection::open(server._dir.path().join("e2e.db")).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM paste", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Log lines that arrive within `wait`.
+fn log_lines(server: &Server, wait: Duration) -> Vec<String> {
+    let deadline = Instant::now() + wait;
+    let mut lines = Vec::new();
+    while let Ok(l) = server
+        .logs
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        lines.push(l);
+    }
+    lines
+}
+
+#[test]
+fn proxy_header_names_the_source_and_is_not_stored() {
+    let sv = start(PROXY_ON);
+    let body = b"line one\nline two\n\x1b[1mbold\x1b[0m \xff\n";
+    for (header, source) in [
+        (proxy_v1("203.0.113.7"), "203.0.113.7"),
+        (proxy_v2("198.51.100.8"), "198.51.100.8"),
+        (proxy_v2("2001:db8:1:2::7"), "2001:db8:1:2::7"),
+        // UNKNOWN names nobody: the peer stays the source
+        (b"PROXY UNKNOWN\r\n".to_vec(), "127.0.0.1"),
+    ] {
+        let reply = paste(sv.port, &cat(&[&header, body]));
+        assert!(reply.starts_with("https://e2e.local/"), "reply: {reply:?}");
+        let slug = slug_of(&reply);
+        assert_eq!(db_body(&sv, slug).unwrap(), body, "{source}");
+        assert_eq!(source_ip(&sv, slug), source);
+    }
+}
+
+#[test]
+fn proxy_header_and_paste_split_any_way_give_the_same_paste() {
+    let sv = start(PROXY_ON);
+    let body = b"one\ntwo\nthree\n";
+    let mut n = 0;
+    for header in [proxy_v1("203.0.113.20"), proxy_v2("203.0.113.21")] {
+        for parts in [
+            vec![cat(&[&header, body])],
+            vec![header.clone(), body.to_vec()],
+            vec![
+                header[..10].to_vec(),
+                cat(&[&header[10..], &body[..3]]),
+                body[3..].to_vec(),
+            ],
+        ] {
+            let parts: Vec<&[u8]> = parts.iter().map(|p| &p[..]).collect();
+            let reply = paste_in_writes(sv.port, &parts);
+            assert!(reply.starts_with("https://e2e.local/"), "reply: {reply:?}");
+            assert_eq!(db_body(&sv, slug_of(&reply)).unwrap(), body);
+            n += 1;
+        }
+    }
+    assert_eq!(paste_count(&sv), n);
+}
+
+#[test]
+fn full_log_line_names_the_address_from_the_header() {
+    let sv = start(&format!("{PROXY_ON}log_pastes = \"full\"\n"));
+    let reply = paste(sv.port, &cat(&[&proxy_v2("203.0.113.30"), b"logged\n"]));
+    let slug = slug_of(&reply).to_string();
+    let want = format!("stored paste as {slug} (7 bytes) from 203.0.113.30");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    while let Ok(l) = sv
+        .logs
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        if l.contains(&want) {
+            return;
+        }
+        seen.push(l);
+    }
+    panic!("no line with {want:?} in {seen:#?}");
+}
+
+#[test]
+fn header_addresses_get_their_own_rate_limits() {
+    let sv = start(&format!(
+        "{PROXY_ON}rate_burst = 1\nrate_per_minute = 0.6\n"
+    ));
+    let a = proxy_v1("203.0.113.40");
+    let b = proxy_v2("198.51.100.40");
+    assert!(paste(sv.port, &cat(&[&a, b"a1"])).starts_with("https://"));
+    assert_eq!(
+        paste(sv.port, &cat(&[&a, b"a2"])),
+        "scrip: rate limited, try again later\n"
+    );
+    assert!(paste(sv.port, &cat(&[&b, b"b1"])).starts_with("https://"));
+}
+
+#[test]
+fn a_ban_on_a_header_address_silences_it_and_not_another() {
+    let sv = start(&format!("{PROXY_ON}ban_reload_secs = 1\n"));
+    let a = proxy_v1("203.0.113.50");
+    let b = proxy_v1("203.0.113.51");
+    assert!(paste(sv.port, &cat(&[&a, b"before"])).starts_with("https://"));
+    let out = Command::new(env!("CARGO_BIN_EXE_scrip"))
+        .args(["ban", "add", "203.0.113.50/32", "--reason", "test"])
+        .arg("--db")
+        .arg(sv._dir.path().join("e2e.db"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !paste(sv.port, &cat(&[&a, b"after"])).is_empty() {
+        assert!(Instant::now() < deadline, "ban never enforced");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let reply = paste(sv.port, &cat(&[&b, b"other"]));
+    assert!(reply.starts_with("https://"), "reply: {reply:?}");
+    assert_eq!(source_ip(&sv, slug_of(&reply)), "203.0.113.51");
+}
+
+#[test]
+fn trusted_peer_without_a_header_gets_no_reply() {
+    let sv = start(PROXY_ON);
+    for body in [
+        &b"hello\n"[..],
+        b"GET / HTTP/1.0\r\n\r\n",
+        b"PROXY TCP4 203.0.113.60 nowhere 1 2\r\nhello\n",
+        b"\r\n\r\n\0\r\nQUIT\n\x31\x11\x00\x0c",
+    ] {
+        assert_eq!(paste(sv.port, body), "", "{body:?}");
+    }
+    assert_eq!(paste_count(&sv), 0);
+    // one warning for the lot: it is throttled to one in ten seconds
+    let warned = log_lines(&sv, Duration::from_secs(2))
+        .into_iter()
+        .filter(|l| l.contains("without a reply") && l.contains("PROXY protocol"))
+        .count();
+    assert_eq!(warned, 1);
+}
+
+#[test]
+fn half_a_header_is_closed_after_the_header_timeout() {
+    // the header limit is the idle timeout here, one second
+    let sv = start(&format!(
+        "{PROXY_ON}idle_timeout_secs = 1\ntotal_deadline_secs = 5\n"
+    ));
+    for header in [proxy_v1("203.0.113.70"), proxy_v2("203.0.113.70")] {
+        let mut s = connect(sv.port);
+        s.write_all(&header[..header.len() / 2]).unwrap();
+        let t0 = Instant::now();
+        let mut reply = Vec::new();
+        let _ = s.read_to_end(&mut reply);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(900),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+        assert!(reply.is_empty(), "{reply:?}");
+    }
+    assert_eq!(paste_count(&sv), 0);
+}
+
+#[test]
+fn the_total_deadline_counts_the_time_spent_on_the_header() {
+    // The header takes two of the four seconds. The paste then goes quiet:
+    // the idle timeout would end it at five seconds, the total deadline
+    // ends it at four, counted from the connect.
+    let sv = start(&format!(
+        "{PROXY_ON}idle_timeout_secs = 3\ntotal_deadline_secs = 4\n"
+    ));
+    let header = proxy_v1("203.0.113.80");
+    let mut s = connect(sv.port);
+    s.write_all(&header[..10]).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    s.write_all(&cat(&[&header[10..], b"slow"])).unwrap();
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).unwrap();
+    let slug = slug_of(&reply);
+    assert_eq!(db_body(&sv, slug).unwrap(), b"slow");
+    let (st, head, _) = http_get(sv.http_port, &format!("/raw/{slug}"));
+    assert_eq!(st, 200);
+    assert!(head.contains("\r\nx-scrip-incomplete: deadline"), "{head}");
+}
+
+#[test]
+fn an_untrusted_peer_header_is_paste_text() {
+    let sv = start(&format!("{PROXY_ON}trusted_proxies = []\n"));
+    let sent = cat(&[&proxy_v1("203.0.113.90"), b"hello\n"]);
+    let reply = paste(sv.port, &sent);
+    assert!(reply.starts_with("https://"), "reply: {reply:?}");
+    let slug = slug_of(&reply);
+    assert_eq!(db_body(&sv, slug).unwrap(), sent);
+    assert_eq!(source_ip(&sv, slug), "127.0.0.1");
+}
+
+#[test]
+fn with_the_option_off_a_header_is_paste_text() {
+    let sv = start("");
+    let sent = cat(&[&proxy_v1("203.0.113.91"), b"hello\n"]);
+    let reply = paste(sv.port, &sent);
+    assert!(reply.starts_with("https://"), "reply: {reply:?}");
+    let slug = slug_of(&reply);
+    assert_eq!(db_body(&sv, slug).unwrap(), sent);
+    assert_eq!(source_ip(&sv, slug), "127.0.0.1");
 }
