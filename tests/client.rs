@@ -26,7 +26,7 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const ARMOUR: &[u8] = b"-----BEGIN AGE ENCRYPTED FILE-----\n";
 
 /// Every program the script runs, builtins of most shells included.
-const TOOLS: [&str; 17] = [
+const TOOLS: [&str; 18] = [
     "curl",
     "sed",
     "cat",
@@ -42,6 +42,7 @@ const TOOLS: [&str; 17] = [
     "printf",
     "grep",
     "kill",
+    "uname",
     "age",
     "age-keygen",
 ];
@@ -277,9 +278,9 @@ impl User {
     }
 }
 
-/// Waits for a run of the script and collects its output. A run that takes
-/// more than a minute is killed, so that a hang fails the test and not the
-/// whole CI job.
+/// Waits for a run of the script and collects its output, less the stdout
+/// that the test took. A run that takes more than a minute is killed, so
+/// that a hang fails the test and not the whole CI job.
 fn finish(mut child: Child) -> Output {
     let drain = |mut pipe: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
@@ -288,7 +289,7 @@ fn finish(mut child: Child) -> Output {
             v
         })
     };
-    let stdout = drain(Box::new(child.stdout.take().unwrap()));
+    let stdout = child.stdout.take().map(|p| drain(Box::new(p)));
     let stderr = drain(Box::new(child.stderr.take().unwrap()));
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
@@ -303,7 +304,7 @@ fn finish(mut child: Child) -> Output {
     };
     Output {
         status,
-        stdout: stdout.join().unwrap(),
+        stdout: stdout.map(|t| t.join().unwrap()).unwrap_or_default(),
         stderr: stderr.join().unwrap(),
     }
 }
@@ -455,6 +456,23 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
+/// This machine's name as the script puts it in the name of a run's folder.
+fn host() -> String {
+    let o = Command::new("uname").arg("-n").output().unwrap();
+    let name = text(&o.stdout).trim_end_matches('\n').to_string();
+    let fits = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    if !name.is_empty() && name.len() <= 64 && name.bytes().all(fits) {
+        name
+    } else {
+        "unknown".to_string()
+    }
+}
+
+/// The folder of the `-e` or `get` run with process ID `pid`.
+fn run_folder(user: &User, pid: u32) -> PathBuf {
+    user.folder().join(format!("run.{}.{pid}", host()))
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -487,16 +505,21 @@ impl FakeServer {
 
     /// `headers` holds whole header lines, each ending in CRLF.
     fn with_headers(status: u16, headers: &str, body: Vec<u8>) -> FakeServer {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
         let mut reply = format!(
             "HTTP/1.1 {status} Fake\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         )
         .into_bytes();
         reply.extend_from_slice(&body);
+        FakeServer::verbatim(reply)
+    }
+
+    /// Answers with `reply` as it is, status line and headers included.
+    fn verbatim(reply: Vec<u8>) -> FakeServer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({
             let (requests, stop) = (requests.clone(), stop.clone());
             move || {
@@ -981,7 +1004,7 @@ async fn no_command_line_carries_a_token() {
     assert_eq!(user.run(&["get"], link.as_bytes()).status.code(), Some(1));
     assert!(user.folder().join("kept").exists());
     let argv = std::fs::read_to_string(&log).unwrap();
-    for program in ["age ", "age-keygen ", "grep "] {
+    for program in ["age ", "age-keygen ", "grep ", "uname "] {
         assert!(
             argv.lines().any(|a| a.starts_with(program)),
             "no {program}in the log:\n{argv}"
@@ -1830,7 +1853,7 @@ async fn a_run_cut_short_leaves_no_folder_behind() {
     std::fs::create_dir_all(user.folder()).unwrap();
     std::fs::set_permissions(user.folder(), Permissions::from_mode(0o700)).unwrap();
     // The folder of a process that is alive stays.
-    let alive = format!("run.{}", std::process::id());
+    let alive = format!("run.{}.{}", host(), std::process::id());
     std::fs::create_dir(user.folder().join(&alive)).unwrap();
     // Starts -e and waits until age reads the paste, which does not end.
     let start = || {
@@ -1839,7 +1862,7 @@ async fn a_run_cut_short_leaves_no_folder_behind() {
             .spawn()
             .unwrap();
         let stdin = run.stdin.take().unwrap();
-        let folder = user.folder().join(format!("run.{}", run.id()));
+        let folder = run_folder(&user, run.id());
         let deadline = Instant::now() + Duration::from_secs(30);
         while !folder.join("recipient").exists() {
             assert!(Instant::now() < deadline, "the run never got to age");
@@ -1861,21 +1884,34 @@ async fn a_run_cut_short_leaves_no_folder_behind() {
     assert!(o.stdout.is_empty(), "{o:?}");
     assert!(!folder.exists());
 
-    // SIGKILL leaves the folder, and the next run removes it.
+    // SIGKILL leaves the folder, and the next run removes it, with any other
+    // folder of this host whose process is gone. A home can be shared by
+    // several hosts, and a process ID means nothing on another one, so their
+    // folders stay.
     let (mut run, stdin, folder) = start();
     run.kill().unwrap();
     run.wait().unwrap();
     drop(stdin);
     assert!(folder.exists());
+    let mut done = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    done.wait().unwrap();
+    let (h, gone) = (host(), done.id());
+    let elsewhere = [format!("run.not-{h}.{gone}"), format!("run.{h}.x.{gone}")];
+    for name in [&elsewhere[0], &elsewhere[1], &format!("run.{h}.{gone}")] {
+        std::fs::create_dir(user.folder().join(name)).unwrap();
+    }
+    let mut left = vec![alive, "tokens".to_string()];
+    left.extend(elsewhere);
+    left.sort();
     let (url, key) = printed_link(&user.run(&["-e"], b"next\n"));
     assert!(
         !folder.exists(),
         "the folder of a run killed with SIGKILL is left"
     );
-    assert_eq!(entries(&user.folder()), [alive.clone(), "tokens".into()]);
+    assert_eq!(entries(&user.folder()), left);
     let o = user.run(&["get", &format!("{}#{key}", local(&url, sv.port))], b"");
     assert_eq!(o.stdout, b"next\n", "{o:?}");
-    assert_eq!(entries(&user.folder()), [alive, "tokens".into()]);
+    assert_eq!(entries(&user.folder()), left);
     assert_eq!(slugs(&user), [slug_of(&url)], "a run cut short pasted");
 }
 
@@ -1929,7 +1965,7 @@ async fn a_get_killed_while_age_writes_leaves_the_key_in_no_file() {
     assert!(wrote, "the run ended before age wrote the paste");
     // Without a reader, age stops.
     drop(out);
-    let folder = user.folder().join(format!("run.{}", run.id()));
+    let folder = run_folder(&user, run.id());
     assert!(folder.exists());
     assert!(entries(&tmp).is_empty(), "{:?}", entries(&tmp));
 
@@ -1942,4 +1978,89 @@ async fn a_get_killed_while_age_writes_leaves_the_key_in_no_file() {
     assert_eq!(entries(&user.folder()), ["tokens"]);
     let found = files_holding(user.dir.path(), key.as_bytes());
     assert!(found.is_empty(), "the key is in {found:?}");
+}
+
+/// Runs `get` with `link` on standard input, reads one byte of the paste and
+/// closes the pipe, as `scrip get | head -c 1` does.
+fn read_one_byte(user: &User, link: &str) -> Output {
+    let input = format!("{link}\n");
+    let mut run = user.spawn(Path::new(SCRIPT_PATH), &["get"], input.as_bytes());
+    let mut out = run.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let wrote = out.read_exact(&mut [0u8; 1]).is_ok();
+        drop(out);
+        let _ = tx.send(wrote);
+    });
+    let wrote = rx.recv_timeout(Duration::from_secs(30));
+    let o = finish(run);
+    assert_eq!(wrote, Ok(true), "no byte of the paste came: {o:?}");
+    o
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_stops_early_gets_no_decryption_error() {
+    if skip_age("a_reader_that_stops_early_gets_no_decryption_error") {
+        return;
+    }
+    let sv = server().await;
+    let user = User::new(sv.port);
+    // More than a pipe holds, so age still has to write when the reader stops.
+    let big: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();
+
+    // SIGPIPE stops age, and scrip ends with age's status and says nothing,
+    // as cat does with a plain paste.
+    let (url, key) = printed_link(&user.run(&["-e"], &big));
+    let o = read_one_byte(&user, &format!("{}#{key}", local(&url, sv.port)));
+    assert_eq!(o.status.code(), Some(141), "{o:?}");
+    assert!(o.stderr.is_empty(), "{}", text(&o.stderr));
+    assert_eq!(entries(&user.folder()), ["tokens"]);
+
+    // The reader did not see all of a burn paste, so its armour is kept.
+    let (url, key) = printed_link(&user.run(&["-e", "-b"], &big));
+    let slug = slug_of(&url);
+    let o = read_one_byte(&user, &format!("{}#{key}", local(&url, sv.port)));
+    assert_eq!(o.status.code(), Some(141), "{o:?}");
+    let kept = user.folder().join("kept").join(format!("{slug}.age"));
+    assert_eq!(
+        text(&o.stderr),
+        format!(
+            "scrip: the server no longer has this paste, so its armour is kept in {}\n",
+            kept.display()
+        )
+    );
+    assert_eq!(raw(sv.port, &slug).0, 404, "the server still has it");
+    assert_eq!(mode(&kept), 0o600);
+    let d = age_decrypt(&std::fs::read(&kept).unwrap(), &key);
+    assert!(d.status.success() && d.stdout == big, "{}", text(&d.stderr));
+    assert_eq!(entries(&user.folder()), ["kept", "tokens"]);
+}
+
+#[test]
+fn get_reads_no_paste_over_64_mib() {
+    if skip("get_reads_no_paste_over_64_mib") {
+        return;
+    }
+    let user = User::new(0);
+    // A server that says how much it sends is refused before the body.
+    let fake = FakeServer::verbatim(
+        format!(
+            "HTTP/1.1 200 Fake\r\nContent-Length: {}\r\nConnection: close\r\n\r\nxyz",
+            (64 << 20) + 1
+        )
+        .into_bytes(),
+    );
+    let o = user.run(&["get", &format!("{}/abcd1234", fake.url())], b"");
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
+    let err = text(&o.stderr);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err:?}");
+    assert!(lines[0].starts_with("curl: (63) "), "{err:?}");
+    assert_eq!(
+        lines[1],
+        format!("scrip: the request to {} failed", fake.url())
+    );
+    assert_eq!(fake.hits(), 1);
+    assert_eq!(entries(&user.folder()), Vec::<String>::new());
 }

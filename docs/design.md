@@ -396,20 +396,26 @@ prints carries the secret key after `#`, which browsers and curl keep to
 themselves, so the server stores ciphertext and never sees the key.
 `scrip get` cuts the fragment off first, checks the rest of the link against
 the `SCRIP_URL` pattern and the slug pattern above, and fetches `/raw/<slug>`
-with a curl config on standard input. It prints a body whose first line is
-not exactly `-----BEGIN AGE ENCRYPTED FILE-----` byte for byte, without age.
+with a curl config on standard input. The config caps the body at 64 MiB.
+Before 8.4.0, curl applies that cap only when the server sends the size
+first, as scrip does. `scrip get` prints a body whose first line is not
+exactly `-----BEGIN AGE ENCRYPTED FILE-----` byte for byte, without age.
 Otherwise it takes the fragment as a key only in the exact shape that
 `age-keygen` writes, hands it to `age -d -i -` on standard input, and age
-writes the plaintext straight to stdout. The key is never an argument or in
-the environment, and scrip writes it to no file. Each run works in a folder
-of its own, `run.<pid>` in the state folder, made with a `mkdir` that fails
-if the name exists and removed on every exit. TMPDIR points into it, so that
-a shell that keeps here-documents in files (mksh, ksh, bash before 5.1) keeps
-them there. A run killed with SIGKILL leaves its folder behind, and the next
-`-e` or `get` removes the folders of runs whose process is gone. The server
-deletes a burn paste when it is read, so when decryption fails scrip copies
-its armour to `kept/<slug>.age` in the state folder, mode 600, before the
-folder goes.
+writes the plaintext straight to stdout. If a signal stops age, most often
+SIGPIPE when the reader stops early, scrip exits with age's status and no
+error line, the same way a plain paste ends. The key is never an argument or
+in the environment, and scrip writes it to no file of its own. Each run works
+in its own folder, `run.<host>.<pid>` in the state folder, made with a
+`mkdir` that fails if the name exists and removed on every exit. TMPDIR
+points into it, so that a shell that keeps here-documents in files (mksh,
+ksh, bash before 5.1) keeps them there. A run killed with SIGKILL leaves its
+folder behind, and the next `-e` or `get` on the same host removes the
+folders of that host's runs whose process is gone. The host is in the name
+because several hosts can share a home, and a process ID means nothing on
+another host. The server deletes a burn paste when it is read, so when
+decryption fails or a signal stops age, scrip copies its armour to
+`kept/<slug>.age` in the state folder, mode 600, before the folder goes.
 
 This origin serves anonymous hostile content, so the viewer is built defensively:
 
@@ -510,7 +516,7 @@ it.
 | property (proptest) | any chunking reassembles byte-identical, a file without CRLF and its boundary in it leaves a multipart upload byte-identical, slug distribution passes chi-square, the bucket never exceeds burst or goes negative, CIDR containment agrees with a reference implementation, a leading line always disarms the probe check |
 | integration | store against a temp DB: concurrent inserts on the PRIMARY KEY, quota refusal at the boundary, the reaper deleting exactly the expired rows |
 | API contract | the router on an ephemeral port: status codes, content types, CSP and nosniff on every response, the slug gate, 413 on oversize bodies |
-| client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token or key in the arguments of any program; with `age` on the PATH, else skipped with a message: encrypted round trips, wrong keys, kept burn pastes, a hostile server on `get`, no key in any request, and nothing left behind, also after SIGKILL |
+| client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token or key in the arguments of any program, the 64 MiB cap of `get`; with `age` on the PATH, else skipped with a message: encrypted round trips, wrong keys, kept burn pastes, a reader that stops early, a hostile server on `get`, no key in any request, and nothing left behind, also after SIGKILL |
 | end-to-end | the release binary as a child process, driven over real sockets, including misbehaving clients, SIGTERM mid-connection, and every startup failure mode |
 | security | traversal and injection slugs, ban enforcement timing, rate limits per /32 and per /64, slowloris, an assertion that paste bytes never reach a `text/html` body, and that opening a burn paste's page never reads it |
 | fuzz | cargo-fuzz over the read loop, slug routing, the TOML loader, duration parsing, X-Forwarded-For, the PROXY protocol parser, and the multipart parser |

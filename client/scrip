@@ -151,17 +151,24 @@ open_state() {
   chmod 700 "$dir" || die "cannot make $dir private"
 }
 
-# open_work: make this run's folder, run.PID in the state folder, with a
-# mkdir that fails on a name that exists. First remove the folders that
-# earlier runs left: a run killed with SIGKILL cannot remove its own.
+# open_work: make this run's folder, run.HOST.PID in the state folder, with
+# a mkdir that fails on a name that exists. First remove the folders that
+# earlier runs on this host left and whose process is gone: a run killed
+# with SIGKILL cannot remove its own. A home can be shared by several hosts,
+# and a process ID means nothing on another one.
 open_work() {
-  for old in "$dir"/run.*; do
-    pid="${old##*/run.}"
+  host="$(uname -n)" || host=''
+  case "$host" in '' | *[!A-Za-z0-9._-]*) host=unknown ;; esac
+  [ "${#host}" -le 64 ] || host=unknown
+  for old in "$dir/run.$host".*; do
+    pid="${old##*.}"
     case "$pid" in '' | *[!0-9]*) continue ;; esac
+    # run.HOST.x.PID belongs to the host HOST.x.
+    [ "${old%.*}" = "$dir/run.$host" ] || continue
     if [ "$pid" = "$$" ] || ! kill -0 "$pid" 2>/dev/null; then rm -rf "$old"; fi
   done
-  mkdir "$dir/run.$$" || die "cannot create $dir/run.$$"
-  work="$dir/run.$$"
+  mkdir "$dir/run.$host.$$" || die "cannot create $dir/run.$host.$$"
+  work="$dir/run.$host.$$"
   # mksh, ksh and bash before 5.1 keep a here-document in a file in TMPDIR
   # while its command runs. In here, a key in one goes with this folder, also
   # after a SIGKILL.
@@ -392,8 +399,11 @@ get_paste() {
   open_state
   open_work
   : >"$work/body"
+  # A server could send without end. 64 MiB is 128 times the largest paste a
+  # scrip server takes by default.
   code="$(curl -q -sS -o "$work/body" -D "$work/head" -w '%{http_code}' -K - <<EOF
 url = "$server/raw/$slug"
+max-filesize = 67108864
 EOF
   )" || die "the request to $server failed"
   [ "$code" = 200 ] || refuse "$code" "$(head -n 1 "$work/body" | tr -cd '\040-\176')"
@@ -404,13 +414,17 @@ EOF
   if tr -d '\r' <"$work/head" | grep -qix 'x-scrip-burn: *1'; then burnt=1; fi
   [ -n "$key" ] || die 'this paste is encrypted, and the link holds no key'
   need_age age 'an encrypted paste'
-  if age -d -i - "$work/body" 2>"$work/age" <<EOF
+  rc=0
+  age -d -i - "$work/body" 2>"$work/age" <<EOF || rc="$?"
 $key
 EOF
-  then
-    burnt=''
+  if [ "$rc" -eq 0 ]; then burnt=''; fi
+  # Above 128, a signal stopped age: SIGPIPE, most often, when a reader such
+  # as head or a pager stops early. scrip then ends as cat would, with the
+  # same status and no error of its own, and keeps a burn paste.
+  if [ "$rc" -eq 0 ] || [ "$rc" -gt 128 ]; then
     tr -cd '\012\040-\176' <"$work/age" >&2
-    return
+    exit "$rc"
   fi
   # age ends each error with a line that asks for a report. The first line
   # says what went wrong.

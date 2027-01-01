@@ -197,7 +197,8 @@ the optional port takes digits, and the path takes letters, digits, `.`, `-`,
 
 scrip also serves a client: a POSIX shell script that needs curl, and age for
 [encrypted pastes](#end-to-end-encrypted-pastes). It pastes, keeps the delete
-token of each paste, and deletes the paste with it later. Each instance serves a copy with its own address filled in:
+token of each paste, and deletes the paste with it later. Each instance
+serves a copy with its own address filled in:
 
 ```sh
 curl -o ~/.local/bin/scrip https://paste.example.com/assets/scrip && chmod +x ~/.local/bin/scrip
@@ -264,7 +265,8 @@ what it holds apart from its size.
 key, or a bare slug on the server of `SCRIP_URL`. A full link names its own
 server, and `SCRIP_URL` plays no part. A paste that is not in armour is
 printed as it is, so `scrip get` reads plain pastes too. An encrypted paste
-whose link holds no key is an error.
+whose link holds no key is an error. `scrip get` refuses a paste larger than
+64 MiB, which is 128 times the default `max_paste_bytes`.
 
 `-e` needs `age` and `age-keygen`, and `scrip get` of an encrypted paste needs
 `age`. Both come in the `age` package of apt, brew, pacman and nix. The rest
@@ -286,7 +288,8 @@ only.
 then cannot be decrypted, with a wrong key or without age for example, scrip
 keeps the armour next to the token file, in `kept/<slug>.age`
 (`~/.local/state/scrip/kept/` by default) with mode 600, and says so on
-stderr. `age -d` with the right key reads it from there.
+stderr. `age -d` with the right key reads it from there. scrip also keeps the
+armour when `head` or a pager stops reading before the end.
 
 ## Encryption at rest
 
