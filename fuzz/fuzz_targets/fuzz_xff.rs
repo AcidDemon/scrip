@@ -38,7 +38,10 @@ fuzz_target!(|input: Input| {
         trusted_proxies: input
             .trusted
             .iter()
-            .map(|n| format!("{}/{}", addr(n.v6, n.octets), n.prefix))
+            .map(|n| {
+                let max = if n.v6 { 129 } else { 33 };
+                format!("{}/{}", addr(n.v6, n.octets), n.prefix % max)
+            })
             .collect(),
         ..Default::default()
     };
@@ -71,9 +74,13 @@ fuzz_target!(|input: Input| {
     let in_header = headers
         .get_all("x-forwarded-for")
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .filter_map(|e| e.trim().parse::<IpAddr>().ok())
+        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+        .filter_map(|e| {
+            std::str::from_utf8(e.trim_ascii())
+                .ok()?
+                .parse::<IpAddr>()
+                .ok()
+        })
         .any(|e| e.to_canonical() == result);
     assert!(in_header, "{result} is not in the header");
 

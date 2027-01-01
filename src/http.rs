@@ -378,15 +378,17 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> IpAddr
     }
     let mut walked = 0;
     for line in headers.get_all("x-forwarded-for").iter().rev() {
-        let Ok(line) = line.to_str() else {
-            return peer;
-        };
-        for entry in line.rsplit(',') {
+        // Split the raw bytes: a byte outside visible ASCII then only spoils
+        // the entry that holds it, and only if the walk reaches that entry.
+        for entry in line.as_bytes().rsplit(|&b| b == b',') {
             walked += 1;
             if walked > MAX_FORWARDED_HOPS {
                 return peer;
             }
-            let Ok(ip) = entry.trim().parse::<IpAddr>() else {
+            let Some(ip) = std::str::from_utf8(entry.trim_ascii())
+                .ok()
+                .and_then(|e| e.parse::<IpAddr>().ok())
+            else {
                 return peer;
             };
             let ip = ip.to_canonical();
@@ -1086,15 +1088,34 @@ mod tests {
         ] {
             assert_eq!(client_ip(proxy, &h, &t), proxy, "{h:?}");
         }
-        // a line that is not visible ASCII counts as an entry that does not parse
-        let mut h = HeaderMap::new();
+        // an entry that is not visible ASCII is an entry that does not parse
         use axum::http::HeaderValue;
-        h.append(
-            "x-forwarded-for",
-            HeaderValue::from_bytes(b"203.0.113.5").unwrap(),
+        let raw = |lines: &[&[u8]]| {
+            let mut h = HeaderMap::new();
+            for l in lines {
+                h.append("x-forwarded-for", HeaderValue::from_bytes(l).unwrap());
+            }
+            h
+        };
+        assert_eq!(
+            client_ip(proxy, &raw(&[b"203.0.113.5", b"\xff"]), &t),
+            proxy
         );
-        h.append("x-forwarded-for", HeaderValue::from_bytes(b"\xff").unwrap());
-        assert_eq!(client_ip(proxy, &h, &t), proxy);
+        assert_eq!(client_ip(proxy, &raw(&[b"203.0.113.5, \xff"]), &t), proxy);
+        assert_eq!(
+            client_ip(proxy, &raw(&[b"203.0.113.5, \xc3\xa9, 192.0.2.10"]), &t),
+            proxy
+        );
+        // a proxy that merges the client's header into its own line puts the
+        // client's bytes to the left of the entry it appends
+        assert_eq!(
+            client_ip(proxy, &raw(&[b"\xc3\xa9, 203.0.113.5"]), &t),
+            ip("203.0.113.5")
+        );
+        assert_eq!(
+            client_ip(proxy, &raw(&[b"\xff", b"203.0.113.5, 192.0.2.10"]), &t),
+            ip("203.0.113.5")
+        );
         // one the walk never reaches does not matter
         assert_eq!(
             client_ip(proxy, &xff(&["nope", "nope, 203.0.113.5, 192.0.2.10"]), &t),
@@ -1202,7 +1223,7 @@ mod tests {
             "2001:db8::1",
             "2001:db8:cd::1",
         ];
-        const JUNK: &[&str] = &["", " ", "x", "1.2.3.4:80", "[::1]", "unknown"];
+        const JUNK: &[&str] = &["", " ", "x", "1.2.3.4:80", "[::1]", "unknown", "é"];
         const NETS: &[&str] = &[
             "127.0.0.0/8",
             "::1/128",
