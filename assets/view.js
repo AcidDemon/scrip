@@ -21,6 +21,23 @@
     extFor: function (name) {
       if (typeof name !== "string" || !/^[a-z0-9]{1,12}$/.test(name)) return "txt";
       return Object.prototype.hasOwnProperty.call(EXT, name) ? EXT[name] : "txt";
+    },
+    loadErrorText: function (status) {
+      if (typeof status === "string") status = Number(status);
+      if (typeof status !== "number" || !Number.isInteger(status) ||
+          status < 100 || status > 599) {
+        return "could not reach the server. Check your connection, then reload.";
+      }
+      var known = {
+        403: "this address is blocked on this instance.",
+        404: "paste not found. It may have expired or been deleted.",
+        429: "too many requests from your address. Wait a minute, then reload.",
+        503: "the server is busy. Reload in a moment.",
+        504: "the server took too long to answer. Reload in a moment."
+      };
+      if (Object.prototype.hasOwnProperty.call(known, status)) return known[status];
+      if (status >= 500) return "the server reported an error (" + status + ").";
+      return "could not load the paste (status " + status + ").";
     }
   };
   if (typeof module !== "undefined" && module.exports) { module.exports = lib; return; }
@@ -377,5 +394,5 @@
       wireAnchors();
       if (highlighted) { selectLines(parseHash(), true); }
     })
-    .catch(function () { c.textContent = "paste not found"; });
+    .catch(function (e) { c.textContent = lib.loadErrorText(Number(e && e.message)); });
 })();
