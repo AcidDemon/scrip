@@ -49,6 +49,7 @@ tooled "viewer tests" node nodejs node --test tests/js/*.test.js
 step "fuzz lockfile" sh -c 'cd fuzz && cargo metadata --locked --format-version 1 >/dev/null'
 
 tooled "actionlint" actionlint actionlint actionlint
+tooled "shellcheck" shellcheck shellcheck shellcheck client/scrip
 
 # Compare directive names in the rendered NixOS units with the Debian units.
 # Requires Nix; skip when unavailable. CI builds the same output with

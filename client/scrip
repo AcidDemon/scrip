@@ -1,0 +1,277 @@
+#!/bin/sh
+# scrip: paste to a scrip server from the shell, and keep the delete token
+# of each paste so that `scrip rm` can delete it later. Needs curl.
+#
+#   scrip [-t TTL] [-b] [file]   paste the file, or standard input
+#   scrip rm URL-or-slug         delete a paste made with this script
+#
+# SCRIP_URL overrides the server. The tokens are kept one line per paste
+# (slug, token, expiry in Unix seconds) in
+# ${XDG_STATE_HOME:-~/.local/state}/scrip/tokens.
+#
+# Tokens, links and replies reach other programs only on standard input,
+# through here-documents, never as arguments: every user of the machine can
+# read the arguments of a running program, and some shells run printf as
+# one.
+set -eu
+
+# The server writes its own address between these quotes when it serves
+# this file. Left empty, the script needs SCRIP_URL.
+default_url=''
+
+# The patterns below count bytes, whatever the locale.
+LC_ALL=C
+export LC_ALL
+# The token folder and file are private from their first byte.
+umask 077
+
+nl='
+'
+tmp=''
+lockdir=''
+unsaved=''
+
+# SCRIP_URL has to match what the server checks before it writes its own
+# address above, so it can go into a curl config line as it is.
+server_re='https\{0,1\}://[A-Za-z0-9.-]\{1,\}\(:[0-9]\{1,\}\)\{0,1\}\(/[A-Za-z0-9._~/-]*\)\{0,1\}'
+
+# The one-line JSON reply to a paste, keys in this order. A value that does
+# not match its pattern makes the whole reply unusable.
+link='https\{0,1\}://[A-Za-z0-9._~:/-]\{1,\}'
+name='[a-z0-9]\{1,26\}'
+reply_re='{"url":"\('"$link"'/\('"$name"'\)\)","raw_url":"'"$link"'/raw/'"$name"'","delete_token":"\([0-9a-f]\{32\}\)","expires_at":\([0-9]\{1,12\}\)}'
+
+usage() {
+  if [ -n "$default_url" ]; then
+    where="The server is $default_url, unless SCRIP_URL names another."
+  else
+    where='Set SCRIP_URL to the address of the scrip server.'
+  fi
+  cat <<EOF
+usage: scrip [-t TTL] [-b] [file]
+       scrip rm URL-or-slug
+
+scrip pastes the file, or standard input, and prints the link. It keeps
+the delete token, so that scrip rm can delete the paste later.
+
+  -t TTL  expire sooner: 90 (seconds), 10m, 2h or 7d
+  -b      burn: delete the paste when it is first read
+  -h      show this help
+
+$where
+Tokens are kept in \$XDG_STATE_HOME/scrip/tokens, by default in
+~/.local/state/scrip/tokens.
+EOF
+}
+
+die() {
+  printf 'scrip: %s\n' "$1" >&2
+  exit 1
+}
+
+cleanup() {
+  if [ -n "$unsaved" ]; then
+    cat >&2 <<EOF
+scrip: the paste worked, but its delete token was not saved: $unsaved
+EOF
+  fi
+  if [ -n "$tmp" ]; then rm -f "$tmp"; fi
+  if [ -n "$lockdir" ]; then rmdir "$lockdir" || :; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+pick_server() {
+  server="${SCRIP_URL:-$default_url}"
+  [ -n "$server" ] ||
+    die 'set SCRIP_URL to the address of a scrip server, such as https://paste.example.com'
+  case "$server" in *"$nl"*) server='' ;; esac
+  ok="$(sed -n "s#^$server_re\$#ok#p" <<EOF
+$server
+EOF
+  )"
+  [ -n "$ok" ] ||
+    die 'SCRIP_URL has to look like https://paste.example.com, with an optional port and path'
+  server="${server%/}"
+  command -v curl >/dev/null 2>&1 || die 'scrip needs curl, and there is none on the PATH'
+}
+
+# Sets dir and tokens, and makes the folder if it is missing.
+open_state() {
+  base="${XDG_STATE_HOME:-}"
+  case "$base" in
+    /*) ;;
+    *)
+      [ -n "${HOME:-}" ] || die 'set HOME or XDG_STATE_HOME, so that scrip can keep the delete tokens'
+      base="$HOME/.local/state"
+      ;;
+  esac
+  dir="$base/scrip"
+  tokens="$dir/tokens"
+  mkdir -p "$dir" || die "cannot create $dir"
+  chmod 700 "$dir" || die "cannot make $dir private"
+}
+
+# well_formed SLUG TOKEN EXPIRY REST: whether the fields of a line of the
+# token file have the shape this script writes.
+well_formed() {
+  [ -z "$4" ] || return 1
+  case "$1" in '' | *[!a-z0-9]*) return 1 ;; esac
+  case "$2" in '' | *[!0-9a-f]*) return 1 ;; esac
+  case "$3" in '' | *[!0-9]*) return 1 ;; esac
+  [ "${#1}" -le 26 ] && [ "${#2}" -eq 32 ] && [ "${#3}" -le 12 ]
+}
+
+# save SLUG [LINE]: rewrite the token file without the lines whose expiry
+# has passed and without the line of SLUG, then add LINE. mkdir either makes
+# the lock or fails, so two runs that end at once take turns instead of one
+# losing the other's line.
+save() {
+  now="$(date +%s)"
+  case "$now" in '' | *[!0-9]*) die 'date +%s did not print the time' ;; esac
+  tries=0
+  until mkdir "$dir/lock" 2>/dev/null; do
+    tries="$((tries + 1))"
+    [ "$tries" -lt 10 ] ||
+      die "$dir/lock is held by another scrip; remove it if no scrip is running"
+    sleep 1
+  done
+  lockdir="$dir/lock"
+  kept=''
+  if [ -f "$tokens" ]; then
+    while IFS=' ' read -r s t e rest || [ -n "$s" ]; do
+      if well_formed "$s" "$t" "$e" "$rest" && [ "$e" -gt "$now" ] && [ "$s" != "$1" ]; then
+        kept="$kept$s $t $e$nl"
+      fi
+    done <"$tokens"
+  fi
+  if [ "$#" -gt 1 ]; then kept="$kept$2$nl"; fi
+  kept="${kept%"$nl"}"
+  tmp="$dir/tokens.$$"
+  rm -f "$tmp"
+  if [ -n "$kept" ]; then
+    cat >"$tmp" <<EOF
+$kept
+EOF
+  else
+    : >"$tmp"
+  fi
+  mv -f "$tmp" "$tokens"
+  tmp=''
+  rmdir "$lockdir"
+  lockdir=''
+}
+
+# refuse CODE BODY: stop with the status and the first line of an error
+# reply, in printable ASCII only, so that it cannot steer the terminal.
+refuse() {
+  msg="$(head -n 1 <<EOF | tr -cd '\040-\176'
+$2
+EOF
+  )"
+  die "the server answered $1${msg:+: $msg}"
+}
+
+paste_file() {
+  if [ -n "$1" ]; then
+    if [ ! -r "$1" ] || [ -d "$1" ]; then die "cannot read $1"; fi
+    data="@$1"
+  else
+    data='@-'
+  fi
+  query=''
+  if [ -n "$ttl" ]; then query="ttl=$ttl"; fi
+  if [ "$burn" = 1 ]; then query="${query:+$query&}burn=1"; fi
+  open_state
+  out="$(curl -q -sS -w '\n%{http_code}' -H 'Accept: application/json' \
+    --data-binary "$data" "$server/${query:+?$query}")" ||
+    die "the request to $server failed"
+  code="${out##*"$nl"}"
+  reply="${out%"$nl"*}"
+  reply="${reply%"$nl"}"
+  [ "$code" = 200 ] || refuse "$code" "$reply"
+  case "$reply" in *"$nl"*) reply='' ;; esac
+  fields="$(sed -n "s#^$reply_re\$#\\1 \\2 \\3 \\4#p" <<EOF
+$reply
+EOF
+  )"
+  [ -n "$fields" ] ||
+    die "the reply from $server is not the one scrip expects, so no token was saved"
+  IFS=' ' read -r url slug token expires <<EOF
+$fields
+EOF
+  unsaved="$token"
+  cat <<EOF
+$url
+EOF
+  save "$slug" "$slug $token $expires"
+  unsaved=''
+}
+
+remove_paste() {
+  slug="${1%%[?#]*}"
+  slug="${slug%/}"
+  slug="${slug##*/}"
+  case "$slug" in '' | *[!a-z0-9]*) die "not a paste link or slug: $1" ;; esac
+  [ "${#slug}" -le 26 ] || die "not a paste link or slug: $1"
+  open_state
+  token=''
+  if [ -f "$tokens" ]; then
+    while IFS=' ' read -r s t e rest || [ -n "$s" ]; do
+      if well_formed "$s" "$t" "$e" "$rest" && [ "$s" = "$slug" ]; then token="$t"; fi
+    done <"$tokens"
+  fi
+  [ -n "$token" ] || die "no delete token for $slug in $tokens"
+  out="$(curl -q -sS -w '\n%{http_code}' -K - <<EOF
+url = "$server/$slug"
+request = "DELETE"
+header = "X-Delete-Token: $token"
+EOF
+  )" || die "the request to $server failed"
+  code="${out##*"$nl"}"
+  case "$code" in
+    200) ;;
+    404) printf 'scrip: %s/%s was already gone, so its token is dropped\n' "$server" "$slug" >&2 ;;
+    *) refuse "$code" "${out%"$nl"*}" ;;
+  esac
+  save "$slug"
+}
+
+if [ "${1-}" = rm ]; then
+  if [ "$#" -ne 2 ]; then
+    usage >&2
+    exit 2
+  fi
+  pick_server
+  remove_paste "$2"
+  exit 0
+fi
+
+ttl=''
+burn=0
+while getopts bht: opt; do
+  case "$opt" in
+    b) burn=1 ;;
+    h)
+      usage
+      exit 0
+      ;;
+    t) ttl="$OPTARG" ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+shift "$((OPTIND - 1))"
+if [ "$#" -gt 1 ]; then
+  usage >&2
+  exit 2
+fi
+if [ -n "$ttl" ]; then
+  case "${ttl%[smhd]}" in
+    '' | *[!0-9]*) die "-t takes 90 (seconds), 10m, 2h or 7d, not $ttl" ;;
+  esac
+fi
+pick_server
+paste_file "${1-}"

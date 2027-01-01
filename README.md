@@ -169,7 +169,7 @@ curl -X DELETE -H "X-Delete-Token: <token>" https://paste.example.com/<slug>
 
 The server stores only a hash of the token, which cannot authorize a delete.
 TCP replies contain only the URL by default, so nc pastes cannot be deleted
-this way; `scrip rm` still works.
+this way; the admin command `scrip rm` still works.
 
 With `tcp_delete_hint = true`, a TCP reply adds the delete command as a second
 line:
@@ -186,6 +186,54 @@ wire can delete the paste. While the setting is on, `base_url` must be safe to
 put in a single-quoted shell word: the host takes letters, digits, `.` and `-`,
 the optional port takes digits, and the path takes letters, digits, `.`, `-`,
 `_`, `~` and `/`. Startup refuses anything else.
+
+## Command line client
+
+scrip also serves a client: a POSIX shell script that needs only curl. It
+pastes, keeps the delete token of each paste, and deletes the paste with it
+later. Each instance serves a copy with its own address filled in:
+
+```sh
+curl -o ~/.local/bin/scrip https://paste.example.com/assets/scrip && chmod +x ~/.local/bin/scrip
+```
+
+```sh
+scrip main.rs                                # paste a file, print the URL
+journalctl -n 200 | scrip                    # paste standard input
+scrip -t 2h -b secret.txt                    # ttl=2h and burn=1
+scrip rm https://paste.example.com/abcd1234  # delete, by URL or slug
+scrip -h                                     # usage
+```
+
+A paste prints the URL on stdout and nothing else. `-t` and `-b` are the
+`ttl` and `burn=1` options above. The script asks for the JSON reply and
+takes it only in the exact shape shown under [Paste](#paste). Any other reply
+is an error: the script exits non-zero and saves nothing.
+
+The tokens are kept in `$XDG_STATE_HOME/scrip/tokens`, or in
+`~/.local/state/scrip/tokens` when `XDG_STATE_HOME` is unset, one line per
+paste with the slug, the token and the expiry in Unix seconds. The folder is
+mode 700 and the file 600. Each paste and each delete also drops the lines of
+pastes that have expired. `scrip rm` looks the token up, sends the delete and
+removes the line, also when the server answers that the paste is already
+gone. The token reaches curl on standard input, never as an argument, so `ps`
+does not show it.
+
+`SCRIP_URL` overrides the server:
+
+```sh
+SCRIP_URL=https://paste.example.com scrip main.rs
+```
+
+It has to have the shape that `tcp_delete_hint` asks of `base_url`. An
+instance whose `base_url` has another shape serves the script without an
+address, and then `SCRIP_URL` has to be set.
+
+The client and the server binary are both called `scrip`, and whichever comes
+first on the `PATH` runs. On the server host, install the client under
+another name or run the admin commands by their full path. A shell function
+named `scrip`, like the netcat alias under [Paste](#paste), hides the client
+too.
 
 ## Encryption at rest
 

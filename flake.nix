@@ -29,6 +29,7 @@
                 ./Cargo.lock
                 ./src
                 ./assets
+                ./client
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
