@@ -27,9 +27,13 @@ pub struct Config {
     pub public_tcp_port: Option<u16>,
     pub base_url: String,
     pub db_path: PathBuf,
-    /// Networks, in CIDR form, whose X-Forwarded-For is believed. See
+    /// Networks, in CIDR form, whose X-Forwarded-For is believed, and whose
+    /// PROXY protocol header is with `tcp_proxy_protocol`. See
     /// `trusted_nets`.
     pub trusted_proxies: Vec<String>,
+    /// Whether a TCP connection from a peer in `trusted_proxies` must start
+    /// with a PROXY protocol header, whose address then counts as the source.
+    pub tcp_proxy_protocol: bool,
     pub max_paste_bytes: u64,
     pub idle_timeout_secs: u64,
     pub total_deadline_secs: u64,
@@ -71,6 +75,7 @@ impl Default for Config {
             base_url: "http://localhost:8080".into(),
             db_path: "scrip.db".into(),
             trusted_proxies: vec!["127.0.0.0/8".into(), "::1/128".into()],
+            tcp_proxy_protocol: false,
             max_paste_bytes: 512 * 1024,
             idle_timeout_secs: 5,
             total_deadline_secs: 30,
@@ -622,6 +627,17 @@ mod tests {
             c.wide_trusted_proxies(),
             nets(&["10.0.0.0/7", "2001:db8::/31", "10.0.0.0/7"])
         );
+    }
+
+    #[test]
+    fn tcp_proxy_protocol_is_off_unless_set() {
+        assert!(!Config::default().tcp_proxy_protocol);
+        let c: Config = toml::from_str("db_path = \"x.db\"\n").unwrap();
+        assert!(!c.tcp_proxy_protocol);
+        let c: Config = toml::from_str("tcp_proxy_protocol = true\n").unwrap();
+        assert!(c.tcp_proxy_protocol);
+        assert!(c.validate().is_ok());
+        assert!(toml::from_str::<Config>("tcp_proxy_protocol = \"yes\"\n").is_err());
     }
 
     #[test]
