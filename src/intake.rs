@@ -12,9 +12,9 @@ use crate::policy::{
     escalated_minutes, source_key, source_key48, Admit, BanList, RateLimiter, ViolationTracker,
     AGGREGATE_FACTOR,
 };
-use crate::protocol::{probe_kind, read_paste, ReadOutcome};
+use crate::protocol::{probe_kind, read_paste, EndReason, ReadOutcome};
 use crate::slug::{random_base36, SLUG_LEN};
-use crate::store::{RoomOutcome, Store, ROW_OVERHEAD};
+use crate::store::{NewPaste, RoomOutcome, Store, ROW_OVERHEAD};
 
 pub struct Ctx {
     pub config: Config,
@@ -206,9 +206,10 @@ pub enum StoreOutcome {
     Error,
 }
 
-/// Per-paste knobs from the HTTP door's query string. The TCP door always
-/// passes the default: raw bytes until EOF leave no room for options
+/// Per-paste knobs. The HTTP door fills them from its query string. The TCP
+/// door sets only `ended`: raw bytes until EOF leave no room for options
 /// without corrupting pastes that happen to start with an option line.
+/// Build one with the fields you set and `..Default::default()`.
 #[derive(Default, Clone, Copy)]
 pub struct PasteOpts {
     /// Requested lifetime in seconds; clamped between one minute and the
@@ -216,6 +217,9 @@ pub struct PasteOpts {
     pub ttl_secs: Option<i64>,
     /// Destroy on first /raw read.
     pub burn: bool,
+    /// How the TCP read ended. HTTP always stores EOF: a slow request ends
+    /// in a 504 and stores nothing.
+    pub ended: EndReason,
 }
 
 /// 128-bit hex delete token and the SHA-256 of its hex form (what the
@@ -397,12 +401,24 @@ fn log_source(mode: LogPastes, ip: IpAddr) -> String {
 }
 
 /// Logs stored pastes according to `log_pastes` for both upload paths.
-fn stored_log_line(mode: LogPastes, slug: &str, ip: IpAddr, size: usize) -> String {
-    match mode {
+fn stored_log_line(
+    mode: LogPastes,
+    slug: &str,
+    ip: IpAddr,
+    size: usize,
+    ended: EndReason,
+) -> String {
+    let line = match mode {
         LogPastes::Full => format!("stored paste as {slug} ({size} bytes) from {ip}"),
         LogPastes::Url => format!("stored paste as {slug} ({size} bytes)"),
         LogPastes::Off => format!("stored a paste of {size} bytes"),
-    }
+    };
+    let timer = match ended {
+        EndReason::Eof => return line,
+        EndReason::IdleTimeout => "idle timeout",
+        EndReason::TotalDeadline => "total deadline",
+    };
+    format!("{line}, ended by the {timer}: may be incomplete")
 }
 
 /// Shared TCP and HTTP write path: check quota, then insert, regenerating
@@ -535,14 +551,23 @@ pub async fn store_paste(
             token_hash.clone(),
         );
         match tokio::task::spawn_blocking(move || {
-            st.insert_paste_opts(&s, &b[..], &ipstr, created, expires, opts.burn, Some(&th))
+            st.insert_paste_opts(NewPaste {
+                slug: &s,
+                body: &b[..],
+                source_ip: &ipstr,
+                created_at: created,
+                expires_at: expires,
+                burn: opts.burn,
+                delete_token_hash: Some(&th),
+                ended: opts.ended,
+            })
         })
         .await
         {
             Ok(Ok(true)) => {
                 tracing::info!(
                     "{}",
-                    stored_log_line(ctx.config.log_mode(), &db_slug, ip, body.len())
+                    stored_log_line(ctx.config.log_mode(), &db_slug, ip, body.len(), opts.ended)
                 );
                 return StoreOutcome::Stored {
                     slug: url_slug,
@@ -602,7 +627,7 @@ async fn handle(mut stream: TcpStream, ip: IpAddr, ctx: Arc<Ctx>) {
         }
     };
 
-    let body = match outcome {
+    let (body, ended) = match outcome {
         ReadOutcome::Empty => return,
         ReadOutcome::TooLarge => {
             let msg = format!("scrip: paste too large (max {cap} bytes)\n");
@@ -610,8 +635,8 @@ async fn handle(mut stream: TcpStream, ip: IpAddr, ctx: Arc<Ctx>) {
             return;
         }
         // Scanners send blank lines; treat them like an empty read.
-        ReadOutcome::Complete(b) if b.trim_ascii().is_empty() => return,
-        ReadOutcome::Complete(b) => Arc::new(b),
+        ReadOutcome::Complete(b, _) if b.trim_ascii().is_empty() => return,
+        ReadOutcome::Complete(b, ended) => (Arc::new(b), ended),
     };
 
     if let Some(kind) = probe_kind(&body) {
@@ -624,7 +649,11 @@ async fn handle(mut stream: TcpStream, ip: IpAddr, ctx: Arc<Ctx>) {
         return;
     }
 
-    match store_paste(&ctx, ip, body, PasteOpts::default()).await {
+    let opts = PasteOpts {
+        ended,
+        ..Default::default()
+    };
+    match store_paste(&ctx, ip, body, opts).await {
         StoreOutcome::Stored { slug, .. } => {
             let reply = format!("{}/{}\n", ctx.config.base_url, slug);
             reply_and_close(&mut stream, reply.as_bytes()).await;
@@ -663,15 +692,56 @@ mod tests {
     #[test]
     fn stored_log_line_shapes_follow_the_knob() {
         let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        let eof = EndReason::Eof;
         assert_eq!(
-            stored_log_line(LogPastes::Full, "abcd1234", ip, 7),
+            stored_log_line(LogPastes::Full, "abcd1234", ip, 7, eof),
             "stored paste as abcd1234 (7 bytes) from 203.0.113.5"
         );
-        let url = stored_log_line(LogPastes::Url, "abcd1234", ip, 7);
+        let url = stored_log_line(LogPastes::Url, "abcd1234", ip, 7, eof);
         assert_eq!(url, "stored paste as abcd1234 (7 bytes)");
         assert!(!url.contains("203.0.113.5"), "url mode must not log the IP");
-        let off = stored_log_line(LogPastes::Off, "abcd1234", ip, 7);
+        let off = stored_log_line(LogPastes::Off, "abcd1234", ip, 7, eof);
         assert_eq!(off, "stored a paste of 7 bytes");
         assert!(!off.contains("abcd1234"), "off mode must not log the slug");
+
+        let idle = EndReason::IdleTimeout;
+        assert_eq!(
+            stored_log_line(LogPastes::Full, "abcd1234", ip, 7, idle),
+            "stored paste as abcd1234 (7 bytes) from 203.0.113.5, \
+             ended by the idle timeout: may be incomplete"
+        );
+        let url = stored_log_line(LogPastes::Url, "abcd1234", ip, 7, idle);
+        assert_eq!(
+            url,
+            "stored paste as abcd1234 (7 bytes), ended by the idle timeout: may be incomplete"
+        );
+        assert!(!url.contains("203.0.113.5"), "url mode must not log the IP");
+        let off = stored_log_line(LogPastes::Off, "abcd1234", ip, 7, idle);
+        assert_eq!(
+            off,
+            "stored a paste of 7 bytes, ended by the idle timeout: may be incomplete"
+        );
+        assert!(!off.contains("abcd1234"), "off mode must not log the slug");
+        assert!(!off.contains("203.0.113.5"), "off mode must not log the IP");
+
+        let deadline = EndReason::TotalDeadline;
+        assert_eq!(
+            stored_log_line(LogPastes::Full, "abcd1234", ip, 7, deadline),
+            "stored paste as abcd1234 (7 bytes) from 203.0.113.5, \
+             ended by the total deadline: may be incomplete"
+        );
+        let url = stored_log_line(LogPastes::Url, "abcd1234", ip, 7, deadline);
+        assert_eq!(
+            url,
+            "stored paste as abcd1234 (7 bytes), ended by the total deadline: may be incomplete"
+        );
+        assert!(!url.contains("203.0.113.5"), "url mode must not log the IP");
+        let off = stored_log_line(LogPastes::Off, "abcd1234", ip, 7, deadline);
+        assert_eq!(
+            off,
+            "stored a paste of 7 bytes, ended by the total deadline: may be incomplete"
+        );
+        assert!(!off.contains("abcd1234"), "off mode must not log the slug");
+        assert!(!off.contains("203.0.113.5"), "off mode must not log the IP");
     }
 }

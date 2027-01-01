@@ -48,9 +48,15 @@ git log --oneline  | nc -N paste.example.com 9999
 journalctl -n 200  | nc -N paste.example.com 9999
 ```
 
-Netcat has to close its write side when stdin runs out, or scrip waits for its
-5 second idle timeout before answering. OpenBSD netcat wants `-N`, GNU netcat
-wants `-q1`, busybox already does it. Worth an alias:
+Netcat has to close its write side when stdin runs out. OpenBSD netcat wants
+`-N`, GNU netcat wants `-q1`, busybox already does it. If it does not, scrip
+waits for 5 seconds of silence, its idle timeout, and stores what arrived by
+then. A build that goes quiet for 5 seconds ends the same way, and an upload
+still going after 30 seconds is cut off there. The reply is the same URL in
+each case, but the viewer shows a notice above such a paste, `/raw` sends
+`X-Scrip-Incomplete: idle` or `deadline`, and the log line names the timeout.
+scrip cannot tell a paused sender from a netcat without `-N`, so the notice
+only says the paste may be incomplete. Worth an alias:
 
 ```sh
 scrip() { nc -N paste.example.com 9999; }

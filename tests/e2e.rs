@@ -215,6 +215,11 @@ fn paste_roundtrip_returns_url_and_stores_exact_bytes() {
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
     assert_eq!(db_body(&sv, slug).unwrap(), body);
+    // a paste the sender closed is whole: no incomplete header
+    let (st, head, raw) = http_get(sv.http_port, &format!("/raw/{slug}"));
+    assert_eq!(st, 200);
+    assert!(!head.contains("x-scrip-incomplete"), "{head}");
+    assert_eq!(raw, body);
 }
 
 #[test]
@@ -271,8 +276,14 @@ fn idle_client_gets_its_partial_paste_after_the_idle_timeout() {
     s.read_to_string(&mut reply).unwrap();
     assert!(t0.elapsed() >= Duration::from_millis(900));
     assert!(t0.elapsed() < Duration::from_secs(4));
-    assert!(reply.starts_with("https://e2e.local/"));
-    assert_eq!(db_body(&sv, slug_of(&reply)).unwrap(), b"partial data");
+    // the reply is the same one line with the bare URL
+    let slug = slug_of(&reply);
+    assert_eq!(reply, format!("https://e2e.local/{slug}\n"));
+    assert_eq!(db_body(&sv, slug).unwrap(), b"partial data");
+    let (st, head, raw) = http_get(sv.http_port, &format!("/raw/{slug}"));
+    assert_eq!(st, 200);
+    assert!(head.contains("\r\nx-scrip-incomplete: idle"), "{head}");
+    assert_eq!(raw, b"partial data");
 }
 
 #[test]
@@ -306,6 +317,15 @@ fn dripper_is_cut_at_the_total_deadline() {
         t0.elapsed() < Duration::from_secs(15),
         "deadline did not fire"
     );
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let _ = s.read_to_end(&mut reply);
+    let reply = String::from_utf8(reply).unwrap();
+    let slug = slug_of(&reply);
+    assert_eq!(reply, format!("https://e2e.local/{slug}\n"));
+    let (st, head, raw) = http_get(sv.http_port, &format!("/raw/{slug}"));
+    assert_eq!(st, 200);
+    assert!(head.contains("\r\nx-scrip-incomplete: deadline"), "{head}");
+    assert!(!raw.is_empty() && raw.iter().all(|&b| b == b'x'), "{raw:?}");
 }
 
 #[test]

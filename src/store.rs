@@ -4,7 +4,40 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection};
 
+use crate::protocol::EndReason;
+
 type BanRow = (String, Option<String>, Option<i64>);
+
+/// One row for `Store::insert_paste_opts`. Build it with the fields you set
+/// and `..Default::default()`, so a new field does not break every caller.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NewPaste<'a> {
+    pub slug: &'a str,
+    pub body: &'a [u8],
+    pub source_ip: &'a str,
+    pub created_at: i64,
+    pub expires_at: i64,
+    /// Destroy the row on its first raw read.
+    pub burn: bool,
+    /// SHA-256 of the token handed to the uploader; authorizes HTTP DELETE.
+    pub delete_token_hash: Option<&'a [u8]>,
+    /// How the upload ended. Anything but EOF means it may be incomplete.
+    pub ended: EndReason,
+}
+
+/// A live paste as the read paths return it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPaste {
+    pub body: Vec<u8>,
+    pub ended: EndReason,
+}
+
+fn stored_paste(r: &rusqlite::Row) -> rusqlite::Result<StoredPaste> {
+    Ok(StoredPaste {
+        body: r.get(0)?,
+        ended: EndReason::from_db(r.get(1)?),
+    })
+}
 
 /// How long a statement waits on a locked database before giving up. Applies
 /// to every query on the shared connection.
@@ -48,7 +81,8 @@ CREATE TABLE IF NOT EXISTS paste (
   source_ip  TEXT,
   source_key TEXT,
   burn       INTEGER NOT NULL DEFAULT 0,
-  delete_token_hash BLOB
+  delete_token_hash BLOB,
+  ended      INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX IF NOT EXISTS paste_expires ON paste(expires_at);
 CREATE INDEX IF NOT EXISTS paste_size ON paste(size);
@@ -199,11 +233,11 @@ impl Store {
         tx.commit()
     }
 
-    /// Adds the per-paste option columns (`burn`, `delete_token_hash`) to a
-    /// database created before they existed. Guarded ALTERs in one
+    /// Adds the per-paste columns (`burn`, `delete_token_hash`, `ended`) to
+    /// a database created before they existed. Guarded ALTERs in one
     /// transaction, same rerunnable shape as `migrate_source_key`; old rows
-    /// keep burn = 0 and a NULL token hash, which no presented token can
-    /// ever match.
+    /// keep burn = 0, a NULL token hash, which no presented token can ever
+    /// match, and ended = 0 (EOF).
     fn migrate_paste_options(conn: &mut Connection) -> rusqlite::Result<()> {
         let tx = conn.transaction()?;
         if !has_column(&tx, "paste", "burn")? {
@@ -211,6 +245,9 @@ impl Store {
         }
         if !has_column(&tx, "paste", "delete_token_hash")? {
             tx.execute_batch("ALTER TABLE paste ADD COLUMN delete_token_hash BLOB;")?;
+        }
+        if !has_column(&tx, "paste", "ended")? {
+            tx.execute_batch("ALTER TABLE paste ADD COLUMN ended INTEGER NOT NULL DEFAULT 0;")?;
         }
         tx.commit()
     }
@@ -225,48 +262,45 @@ impl Store {
         created_at: i64,
         expires_at: i64,
     ) -> rusqlite::Result<bool> {
-        self.insert_paste_opts(slug, body, source_ip, created_at, expires_at, false, None)
+        self.insert_paste_opts(NewPaste {
+            slug,
+            body,
+            source_ip,
+            created_at,
+            expires_at,
+            ..Default::default()
+        })
     }
 
-    /// The full insert behind `insert_paste`: `burn` marks the row to be
-    /// destroyed on its first raw read, `delete_token_hash` (SHA-256 of the
-    /// token handed to the uploader) authorizes HTTP DELETE.
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_paste_opts(
-        &self,
-        slug: &str,
-        body: &[u8],
-        source_ip: &str,
-        created_at: i64,
-        expires_at: i64,
-        burn: bool,
-        delete_token_hash: Option<&[u8]>,
-    ) -> rusqlite::Result<bool> {
-        let key = source_ip
+    /// The full insert behind `insert_paste`, with every per-paste option.
+    pub fn insert_paste_opts(&self, p: NewPaste<'_>) -> rusqlite::Result<bool> {
+        let key = p
+            .source_ip
             .parse::<std::net::IpAddr>()
             .ok()
             .map(|ip| crate::policy::source_key(ip).to_string());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let r = conn.execute(
             "INSERT INTO paste (slug, body, size, created_at, expires_at, source_ip, source_key,
-                                burn, delete_token_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                burn, delete_token_hash, ended)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
-                slug,
-                body,
-                body.len() as i64,
-                created_at,
-                expires_at,
-                source_ip,
+                p.slug,
+                p.body,
+                p.body.len() as i64,
+                p.created_at,
+                p.expires_at,
+                p.source_ip,
                 key,
-                burn as i64,
-                delete_token_hash
+                p.burn as i64,
+                p.delete_token_hash,
+                p.ended as i64
             ],
         );
         match r {
             Ok(_) => {
                 self.total
-                    .fetch_add(body.len() as i64 + ROW_OVERHEAD as i64, Ordering::Relaxed);
+                    .fetch_add(p.body.len() as i64 + ROW_OVERHEAD as i64, Ordering::Relaxed);
                 Ok(true)
             }
             Err(rusqlite::Error::SqliteFailure(e, _))
@@ -278,15 +312,21 @@ impl Store {
         }
     }
 
-    /// Burn rows are excluded on purpose: `claim_burn` is their only way
-    /// out, so no plain read path can leak a burn body and leave the row
-    /// alive for a second reader.
+    /// The body alone; see `get_stored`.
     pub fn get_paste(&self, slug: &str) -> rusqlite::Result<Option<Vec<u8>>> {
+        Ok(self.get_stored(slug)?.map(|p| p.body))
+    }
+
+    /// Burn rows are excluded on purpose: `claim_burn_stored` is their only
+    /// way out, so no plain read path can leak a burn body and leave the row
+    /// alive for a second reader.
+    pub fn get_stored(&self, slug: &str) -> rusqlite::Result<Option<StoredPaste>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
-            "SELECT body FROM paste WHERE slug = ?1 AND burn = 0 AND expires_at > unixepoch()",
+            "SELECT body, ended FROM paste
+             WHERE slug = ?1 AND burn = 0 AND expires_at > unixepoch()",
             params![slug],
-            |r| r.get(0),
+            stored_paste,
         )
         .map(Some)
         .or_else(|e| match e {
@@ -295,32 +335,37 @@ impl Store {
         })
     }
 
+    /// The body alone; see `claim_burn_stored`.
+    pub fn claim_burn(&self, slug: &str) -> rusqlite::Result<Option<Vec<u8>>> {
+        Ok(self.claim_burn_stored(slug)?.map(|p| p.body))
+    }
+
     /// Atomic take for burn-after-read: one DELETE ... RETURNING, so however
     /// many readers race, exactly one gets the body and the rest see None.
     /// secure_delete then zeroes the row image on disk. Returns None for
-    /// non-burn rows too; callers fall back to `get_paste`.
-    pub fn claim_burn(&self, slug: &str) -> rusqlite::Result<Option<Vec<u8>>> {
+    /// non-burn rows too; callers fall back to `get_stored`.
+    pub fn claim_burn_stored(&self, slug: &str) -> rusqlite::Result<Option<StoredPaste>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let row: Option<(Vec<u8>, i64)> = conn
+        let row: Option<(StoredPaste, i64)> = conn
             .query_row(
                 "DELETE FROM paste WHERE slug = ?1 AND burn = 1 AND expires_at > unixepoch()
-                 RETURNING body, size",
+                 RETURNING body, ended, size",
                 params![slug],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((stored_paste(r)?, r.get(2)?)),
             )
             .map(Some)
             .or_else(|e| match e {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),
                 e => Err(e),
             })?;
-        let Some((body, size)) = row else {
+        let Some((paste, size)) = row else {
             return Ok(None);
         };
         self.total
             .fetch_sub(size + ROW_OVERHEAD as i64, Ordering::Relaxed);
         drop(conn);
         self.checkpoint_after_destroy("burn-after-read");
-        Ok(Some(body))
+        Ok(Some(paste))
     }
 
     /// Attempts a WAL checkpoint after a burn read or token delete.

@@ -104,3 +104,17 @@ code {
 #c .line:hover::before { opacity: 0.8; }
 #c .line.hit { background: rgba(187, 128, 9, 0.16); box-shadow: inset 2px 0 0 #bb8009; }
 #c .line.hit::before { opacity: 0.95; color: #bb8009; }
+/* The notice above a paste that a timeout ended. It is a code.hljs element
+   so every theme colours it like the paste; the rest undoes the code rule
+   at the top of this file, whose display: block would also beat hidden.
+   Unselectable like the bar, so select-all copies only the paste. */
+#incomplete {
+  min-height: 0;
+  padding: 0.6rem 1.25rem;
+  font-size: 12px;
+  border-left: 3px solid #bb8009;
+  opacity: 0.85;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#incomplete[hidden] { display: none; }
