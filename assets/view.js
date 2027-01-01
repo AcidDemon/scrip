@@ -167,10 +167,12 @@
   function applyLines() {
     c.classList.toggle("lines", linesOn);
     linesBtn.classList.toggle("off", !linesOn);
+    linesBtn.ariaPressed = linesOn ? "true" : "false";
   }
   function applyWrap() {
     c.classList.toggle("nowrap", !wrapOn);
     wrapBtn.classList.toggle("off", !wrapOn);
+    wrapBtn.ariaPressed = wrapOn ? "true" : "false";
   }
 
   linesBtn.addEventListener("click", function () {
