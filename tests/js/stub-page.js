@@ -96,14 +96,18 @@ function stubElement(tag = "div") {
 }
 
 // Opens /abc<search><hash> with localStorage holding `saved` and the local
-// clock at localMs; the fetch of the paste answers 200 with `body` and
+// clock at localMs; the fetch of the paste answers `status` with `body` and
 // `headers`. ansi.js loads before view.js, as in view.html, unless `ansi`
 // is false. `copied` collects what the copy button writes, `downloads` the
-// blobs the download button saves, `highlighted` the text highlight.js got.
-// With copyFails the clipboard refuses every write and `copied` stays empty.
+// blobs the download button saves, `highlighted` the text highlight.js got,
+// `fetches` the method and URL of each fetch and `opened` each URL that
+// window.open got. With copyFails the clipboard refuses every write and
+// `copied` stays empty. With burn the page is the one a burn paste gets:
+// data-burn on the body and the button hidden, as the server sends them.
 async function openPaste({
   body,
   headers = {},
+  status = 200,
   search = "",
   hash = "",
   saved = {},
@@ -111,6 +115,7 @@ async function openPaste({
   ansi = true,
   copyFails = false,
   detect = "python",
+  burn = false,
 }) {
   const elements = {};
   const element = (id) => {
@@ -123,6 +128,7 @@ async function openPaste({
         label.textContent = "copy";
         elements[id].appendChild(label);
       }
+      if (id === "burnread") elements[id].hidden = true;
     }
     return elements[id];
   };
@@ -132,6 +138,8 @@ async function openPaste({
   const downloads = [];
   const highlighted = [];
   const detected = [];
+  const fetches = [];
+  const opened = [];
   class LocalDate extends Date {
     static now() {
       return localMs;
@@ -156,7 +164,9 @@ async function openPaste({
     window: {
       matchMedia: () => ({ matches: false }),
       addEventListener() {},
-      open() {},
+      open(url) {
+        opened.push(url);
+      },
       isSecureContext: true,
     },
     navigator: {
@@ -195,16 +205,19 @@ async function openPaste({
     URLSearchParams,
     Blob,
     Date: LocalDate,
-    fetch: () =>
-      Promise.resolve({
-        ok: true,
-        status: 200,
+    fetch(url, options = {}) {
+      fetches.push({ method: options.method || "GET", url });
+      return Promise.resolve({
+        ok: status >= 200 && status < 300,
+        status,
         headers: new Headers(headers),
         text: () => Promise.resolve(body),
-      }),
+      });
+    },
     Promise,
     setTimeout,
   };
+  if (burn) context.document.body.dataset.burn = "";
   vm.createContext(context);
   if (ansi) vm.runInContext(ANSI, context);
   vm.runInContext(SOURCE, context);
@@ -213,7 +226,18 @@ async function openPaste({
   const press = (key) => {
     for (const fn of keydown) fn({ key, target: { tagName: "BODY" }, preventDefault() {} });
   };
-  return { elements, storage, press, copied, downloads, highlighted, detected, body: context.document.body };
+  return {
+    elements,
+    storage,
+    press,
+    copied,
+    downloads,
+    highlighted,
+    detected,
+    fetches,
+    opened,
+    body: context.document.body,
+  };
 }
 
 module.exports = { openPaste };

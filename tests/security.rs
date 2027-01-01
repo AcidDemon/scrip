@@ -9,7 +9,29 @@ use scrip::policy::Admit;
 use scrip::store::Store;
 
 mod support;
-use support::{get, post, serve};
+use support::{get, post, request, serve};
+
+fn slug_of(body: &[u8]) -> String {
+    let url = String::from_utf8(body.to_vec()).unwrap();
+    url.trim().rsplit('/').next().unwrap().to_string()
+}
+
+/// A request with no header but Host and Content-Length.
+fn send(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, std::collections::HashMap<String, String>, Vec<u8>) {
+    request(
+        port,
+        &format!(
+            "{method} {path} HTTP/1.0\r\nHost: t.local\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        ),
+        body,
+    )
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn traversal_and_injection_slugs_never_reach_anything() {
@@ -69,6 +91,58 @@ async fn paste_bytes_never_enter_html() {
     assert_eq!(h["content-type"], "text/plain; charset=utf-8");
     assert_eq!(h["x-content-type-options"], "nosniff");
     assert_eq!(raw, marker);
+
+    // A burn paste's page holds no paste byte either, and nothing in it
+    // loads /raw: the one place it names /raw is the action of the noscript
+    // form, which only a submit sends.
+    let (st, _, body) = send(sv.port, "POST", "/?burn=1", marker);
+    assert_eq!(st, 200);
+    let slug = slug_of(&body);
+    let (st, h, page) = get(sv.port, &format!("/{slug}"));
+    assert_eq!(st, 200);
+    assert!(h["content-type"].starts_with("text/html"));
+    let page = String::from_utf8_lossy(&page);
+    assert!(
+        !page.contains("XSSMARKER7f3a"),
+        "burn paste bytes leaked into HTML"
+    );
+    assert_eq!(page.matches("/raw/").count(), 1, "{page}");
+    assert!(
+        page.contains(&format!(
+            r#"<noscript><form method="post" action="/raw/{slug}">"#
+        )),
+        "{page}"
+    );
+    let (st, h, raw) = send(sv.port, "POST", &format!("/raw/{slug}"), b"");
+    assert_eq!(st, 200);
+    assert_eq!(h["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(raw, marker);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_a_burn_page_never_consumes_the_paste() {
+    // A chat's link preview, a mail scanner or a link checker loads the
+    // page or sends a HEAD; only the button's POST may read the paste.
+    for encrypt in [false, true] {
+        let sv = serve(|c| c.encrypt_at_rest = encrypt).await;
+        let (st, _, body) = send(sv.port, "POST", "/?burn=1", b"secret");
+        assert_eq!(st, 200);
+        let slug = slug_of(&body);
+        for _ in 0..10 {
+            let (st, _, page) = get(sv.port, &format!("/{slug}"));
+            assert_eq!(st, 200, "GET, encrypt {encrypt}");
+            assert!(!String::from_utf8_lossy(&page).contains("secret"));
+            let (st, _, _) = send(sv.port, "HEAD", &format!("/{slug}"), b"");
+            assert_eq!(st, 200, "HEAD, encrypt {encrypt}");
+        }
+        let (st, h, raw) = send(sv.port, "POST", &format!("/raw/{slug}"), b"");
+        assert_eq!(st, 200, "encrypt {encrypt}");
+        assert_eq!(raw, b"secret");
+        assert_eq!(h["x-scrip-burn"], "1");
+        let (st, _, _) = get(sv.port, &format!("/{slug}"));
+        assert_eq!(st, 404, "encrypt {encrypt}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

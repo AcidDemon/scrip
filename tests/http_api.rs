@@ -35,8 +35,10 @@ async fn headers_are_exact_on_every_route() {
         .next()
         .unwrap()
         .to_string();
+    let (_, _, body) = post_path(sv.port, "/?burn=1", b"y");
+    let burn = slug_of(&body);
 
-    for path in ["/", &format!("/{slug}"), "/nosuch1"] {
+    for path in ["/", &format!("/{slug}"), &format!("/{burn}"), "/nosuch1"] {
         let (_, h, _) = get(sv.port, path);
         assert_eq!(h["content-security-policy"], CSP, "CSP on {path}");
         assert_eq!(h["x-frame-options"], "DENY", "x-frame-options on {path}");
@@ -969,13 +971,14 @@ async fn burn_paste_survives_viewing_and_dies_on_first_raw_read() {
     let tok = &h["x-delete-token"];
     assert_eq!(tok.len(), 32, "128-bit hex token");
 
-    // the viewer warns instead of rendering, and does not consume
+    // the viewer waits for a click instead of fetching, and does not consume
     for _ in 0..2 {
         let (st, _, page) = get(sv.port, &format!("/{slug}"));
         assert_eq!(st, 200);
+        let page = String::from_utf8_lossy(&page);
         assert!(
-            String::from_utf8_lossy(&page).contains("self-destructs"),
-            "burn viewer must warn, not render"
+            page.contains("<body data-burn>") && page.contains("This paste can be read once."),
+            "burn viewer must wait, not fetch"
         );
     }
     // first raw read returns the body, second finds nothing
@@ -995,23 +998,162 @@ async fn burn_page_reads_by_form_post_not_by_link() {
     let slug = slug_of(&body);
     let (_, _, page) = get(sv.port, &format!("/{slug}"));
     let page = String::from_utf8(page).unwrap();
+    // without JavaScript, the form in the noscript block reads the paste
     assert!(
-        page.contains(&format!(r#"<form method="post" action="/raw/{slug}">"#)),
+        page.contains(&format!(
+            r#"<noscript><form method="post" action="/raw/{slug}">"#
+        )),
         "{page}"
     );
-    // A crawler or mail scanner follows every link on the page; none of
-    // them may be the raw URL, and following them all leaves the paste.
-    for href in page.split(r#"href=""#).skip(1) {
-        let href = href.split('"').next().unwrap();
-        assert!(!href.starts_with("/raw/"), "followable raw link: {href}");
-        get(sv.port, href);
+    // A crawler or mail scanner follows every link on the page, and a
+    // browser loads every src; none of them may be the raw URL, and
+    // following them all leaves the paste.
+    for attr in [r#"href=""#, r#"src=""#] {
+        for url in page.split(attr).skip(1) {
+            let url = url.split('"').next().unwrap();
+            assert!(!url.contains("/raw/"), "{attr}{url}");
+            if url.starts_with('/') {
+                get(sv.port, url);
+            }
+        }
     }
+    // and the form's action is the one place the page names /raw
+    assert_eq!(page.matches("/raw/").count(), 1, "{page}");
     // the button's POST claims it exactly once
-    let (st, _, raw) = post_path(sv.port, &format!("/raw/{slug}"), b"");
+    let (st, h, raw) = post_path(sv.port, &format!("/raw/{slug}"), b"");
     assert_eq!(st, 200);
     assert_eq!(raw, b"secret");
+    assert_eq!(h["x-scrip-burn"], "1");
     let (st, _, _) = post_path(sv.port, &format!("/raw/{slug}"), b"");
     assert_eq!(st, 404);
+}
+
+/// Opening the page of a burn paste reads nothing, and neither does a HEAD
+/// of it, as a link preview or a link checker sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_a_burn_page_consumes_nothing() {
+    let sv = serve(|_| {}).await;
+    let (_, _, body) = post_path(sv.port, "/?burn=1", b"secret");
+    let slug = slug_of(&body);
+    for _ in 0..10 {
+        let (st, h, page) = get(sv.port, &format!("/{slug}"));
+        assert_eq!(st, 200);
+        assert!(h["content-type"].starts_with("text/html"), "{h:?}");
+        assert!(String::from_utf8_lossy(&page).contains("<body data-burn>"));
+        let (st, h, _) = head(sv.port, &format!("/{slug}"));
+        assert_eq!(st, 200);
+        assert!(h["content-type"].starts_with("text/html"), "{h:?}");
+    }
+    let (st, h, raw) = raw_req(sv.port, "POST", &slug);
+    assert_eq!(st, 200);
+    assert_eq!(raw, b"secret");
+    assert_eq!(h["x-scrip-burn"], "1");
+    // a reload after that read shows nothing
+    let (st, _, _) = get(sv.port, &format!("/{slug}"));
+    assert_eq!(st, 404);
+}
+
+/// The page of a burn paste is the viewer with the same scripts and bar,
+/// waiting for a click: the warning where the paste goes, the button that
+/// view.js shows, and the noscript form. Only the slug differs from one
+/// burn paste to the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn burn_page_is_the_viewer_waiting_for_a_click() {
+    let sv = serve(|_| {}).await;
+    let (_, _, body) = post_path(sv.port, "/?burn=1", b"secret");
+    let slug = slug_of(&body);
+    let (st, h, page) = get(sv.port, &format!("/{slug}"));
+    assert_eq!(st, 200);
+    assert_eq!(h["content-security-policy"], CSP);
+    let page = String::from_utf8(page).unwrap();
+    assert!(page.contains("<body data-burn>"), "{page}");
+    assert!(
+        page.contains(concat!(
+            r#"<pre><code id="c" class="hljs">This paste can be read once. "#,
+            r#"Opening it deletes it on the server."#,
+            r#"<button id="burnread" type="button" hidden>Show it once</button>"#,
+            "</code></pre>\n<noscript>",
+        )),
+        "{page}"
+    );
+    assert!(!page.contains("loading…"), "{page}");
+    for script in [
+        vendored("hl.js"),
+        vendored("nix.js"),
+        "/assets/log.js".into(),
+        "/assets/ansi.js".into(),
+        "/assets/view.js".into(),
+    ] {
+        let tag = format!(r#"<script src="{script}"></script>"#);
+        assert!(page.contains(&tag), "missing {tag}");
+    }
+    for id in [
+        "incomplete",
+        "bar",
+        "themepick",
+        "facts",
+        "langpick",
+        "linestoggle",
+        "wraptoggle",
+        "ansitoggle",
+        "rawlink",
+        "download",
+        "copy",
+    ] {
+        assert!(page.contains(&format!(r#"id="{id}""#)), "missing {id}");
+    }
+    let (_, _, body) = post_path(sv.port, "/?burn=1", b"other");
+    let other = slug_of(&body);
+    let (_, _, page2) = get(sv.port, &format!("/{other}"));
+    assert_eq!(
+        String::from_utf8(page2).unwrap().replace(&other, &slug),
+        page
+    );
+}
+
+/// A normal paste's page is the shell exactly as the template has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn normal_page_is_the_plain_shell() {
+    let sv = serve(|_| {}).await;
+    let (_, _, body) = post(sv.port, b"hello", "");
+    let (st, _, page) = get(sv.port, &format!("/{}", slug_of(&body)));
+    assert_eq!(st, 200);
+    let shell = include_str!("../assets/view.html").replace(
+        "{vendored}",
+        &format!("/assets/{}", *scrip::http::VENDORED_TAG),
+    );
+    assert_eq!(String::from_utf8(page).unwrap(), shell);
+}
+
+/// Readers who click at the same moment: one gets the paste, every other
+/// one a 404.
+#[tokio::test(flavor = "multi_thread")]
+async fn readers_at_the_same_moment_get_the_paste_once() {
+    let sv = serve(|_| {}).await;
+    for _ in 0..5 {
+        let (_, _, body) = post_path(sv.port, "/?burn=1", b"secret");
+        let slug = slug_of(&body);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (port, slug, start) = (sv.port, slug.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    raw_req(port, "POST", &slug)
+                })
+            })
+            .collect();
+        let answers: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+        let read: Vec<_> = answers.iter().filter(|(st, _, _)| *st == 200).collect();
+        assert_eq!(read.len(), 1, "{answers:?}");
+        assert_eq!(read[0].2, b"secret");
+        assert_eq!(read[0].1["x-scrip-burn"], "1");
+        assert_eq!(
+            answers.iter().filter(|(st, _, _)| *st == 404).count(),
+            3,
+            "{answers:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1124,7 +1266,12 @@ async fn encrypted_burn_and_delete_work_end_to_end() {
     let token = slug_of(&body);
     let (st, _, page) = get(sv.port, &format!("/{token}"));
     assert_eq!(st, 200);
-    assert!(String::from_utf8_lossy(&page).contains("self-destructs"));
+    let page = String::from_utf8_lossy(&page);
+    assert!(page.contains("<body data-burn>"), "{page}");
+    assert!(
+        page.contains(&format!(r#"action="/raw/{token}""#)),
+        "{page}"
+    );
     let (st, _, _) = head(sv.port, &format!("/raw/{token}"));
     assert_eq!(st, 200, "a HEAD probe must not consume");
     let (st, _, raw) = get(sv.port, &format!("/raw/{token}"));

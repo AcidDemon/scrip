@@ -45,7 +45,10 @@ const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=()";
 
 const LANDING: &str = include_str!("../assets/index.html");
 const SHELL: &str = include_str!("../assets/view.html");
-const BURN_PAGE: &str = include_str!("../assets/burn.html");
+/// Where the shell shows the paste, and `loading…` until view.js has it.
+const SHELL_LOADING: &str = r#"<pre><code id="c">loading…</code></pre>"#;
+/// What a burn paste's shell has in place of `SHELL_LOADING`.
+const BURN_PART: &str = include_str!("../assets/burn.html");
 const NOT_FOUND_PAGE: &str = include_str!("../assets/404.html");
 const VIEW_JS: &str = include_str!("../assets/view.js");
 const LANDING_JS: &str = include_str!("../assets/landing.js");
@@ -96,6 +99,20 @@ pub static VENDORED_TAG: LazyLock<String> = LazyLock::new(|| {
 static SHELL_PAGE: LazyLock<String> =
     LazyLock::new(|| SHELL.replace("{vendored}", &format!("/assets/{}", *VENDORED_TAG)));
 
+/// The shell of a burn paste before its one read: `data-burn` on the body,
+/// and the warning, a button that view.js shows and a noscript form in
+/// place of `loading…`. view.js fetches nothing on this page until the
+/// button is clicked. `view` fills in `{slug}`.
+static BURN_SHELL_PAGE: LazyLock<String> = LazyLock::new(|| {
+    let page = SHELL_PAGE
+        .replacen("<body>", "<body data-burn>", 1)
+        .replacen(SHELL_LOADING, BURN_PART.trim_end(), 1);
+    // Without data-burn, view.js would fetch /raw as the page loads and so
+    // delete the paste. Without the burn part, nothing could read it.
+    assert!(page.contains("<body data-burn>") && page.contains(BURN_PART.trim_end()));
+    page
+});
+
 pub fn router(ctx: Arc<Ctx>) -> Router {
     // Room for a multipart envelope around a file right at the cap; `create`
     // holds the paste itself to max_paste_bytes.
@@ -105,8 +122,9 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/healthz", get(|| async { "" }))
         .route("/assets/{file}", get(asset))
         .route("/assets/{tag}/{file}", get(vendored))
-        // POST is the burn page's button: crawlers and mail scanners follow
-        // links, but never submit forms.
+        // POST is what the button on a burn paste's page sends, by fetch or
+        // by its noscript form: crawlers and mail scanners follow links, but
+        // never submit forms.
         .route("/raw/{slug}", get(raw).post(raw))
         .route("/{slug}", get(view).delete(delete_paste))
         .layer(DefaultBodyLimit::max(max))
@@ -584,15 +602,11 @@ async fn view(State(ctx): State<Arc<Ctx>>, Path(slug): Path<String>, _gate: Read
     let st = ctx.store.clone();
     let s = db_slug(&slug);
     match tokio::task::spawn_blocking(move || st.burn_status(&s)).await {
-        // The shell auto-fetches /raw to render, which would consume a burn
-        // paste just by opening the page (or by a chat link preview). Burn
-        // rows get a warning page with an explicit link instead.
-        Ok(Ok(Some(true))) => html(
-            StatusCode::OK,
-            BURN_PAGE
-                .replace("{base_url}", &ctx.config.base_url)
-                .replace("{slug}", &slug),
-        ),
+        // The shell fetches /raw as it loads, which would consume a burn
+        // paste just by opening the page, or by a chat link preview. Burn
+        // rows get the copy that waits for a click instead. The slug passed
+        // valid_slug above, so it is safe in the form's action.
+        Ok(Ok(Some(true))) => html(StatusCode::OK, BURN_SHELL_PAGE.replace("{slug}", &slug)),
         Ok(Ok(Some(false))) => html(StatusCode::OK, SHELL_PAGE.as_str()),
         Ok(Ok(None)) => html(StatusCode::NOT_FOUND, NOT_FOUND_PAGE),
         _ => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
@@ -977,6 +991,25 @@ mod tests {
         assert!(!valid_slug("a b"));
         assert!(!valid_slug("a\0b"));
         assert!(!valid_slug("a'or'1"));
+    }
+
+    /// The burn page is the viewer with the same scripts, styles and bar,
+    /// and only the body's mark and the paste area changed.
+    #[test]
+    fn burn_shell_is_the_shell_with_two_changes() {
+        let page = BURN_SHELL_PAGE.as_str();
+        assert_eq!(page.matches("<body data-burn>").count(), 1);
+        assert_eq!(page.matches(BURN_PART.trim_end()).count(), 1);
+        let undone = page.replacen("<body data-burn>", "<body>", 1).replacen(
+            BURN_PART.trim_end(),
+            SHELL_LOADING,
+            1,
+        );
+        assert_eq!(undone, *SHELL_PAGE);
+        // `view` fills in the one placeholder left, in the form's action.
+        assert_eq!(page.matches('{').count(), 1, "{page}");
+        assert_eq!(page.matches("{slug}").count(), 1, "{page}");
+        assert!(page.contains(r#"<form method="post" action="/raw/{slug}">"#));
     }
 
     #[test]

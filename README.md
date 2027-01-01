@@ -153,12 +153,18 @@ curl --data-binary @secret.txt 'https://paste.example.com/?burn=1'
 seconds or an `s`, `m`, `h`, `d` suffix, clamped between one minute and
 `retention_days`.
 
-`burn=1` makes the paste self-destruct on its first raw read. The viewer page
-warns instead of rendering, because rendering would consume the paste; so
-would a chat client's link preview, which is why the warning page exists.
-Its button reads the paste with a POST, which crawlers and mail scanners
-that follow links never send. Share the viewer link, not the raw one: any
-GET of `/raw/<slug>` eats the paste, mail scanners included.
+`burn=1` makes the paste self-destruct on its first raw read. Opening the
+viewer link reads nothing, so a chat client's link preview or a mail scanner
+cannot use up that read. The page shows a warning and a button labelled
+"Show it once". The button reads the paste with a POST, which crawlers and
+mail scanners that follow links never send, and the viewer shows it like any
+other paste, with highlighting, line numbers, copy and download. A notice
+above it says that the paste is now gone from the server, so copy or
+download what you need before you leave: a reload shows nothing. The bar
+leaves out raw on a burn paste, and `r` does nothing there. Without
+JavaScript the button posts a form and the browser shows the bare text.
+Share the viewer link, not the raw one: any GET of `/raw/<slug>` eats the
+paste, mail scanners included.
 
 Every curl paste answers with an `X-Delete-Token` header, and presenting that
 token deletes the paste:

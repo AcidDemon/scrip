@@ -64,7 +64,7 @@ async function runViewer(fetchImpl) {
     createElement: stubElement,
     addEventListener() {},
     head: { appendChild() {} },
-    body: { style: {}, classList: { toggle() {} }, appendChild() {}, removeChild() {} },
+    body: { style: {}, dataset: {}, classList: { toggle() {} }, appendChild() {}, removeChild() {} },
     execCommand: () => true,
   };
   const window = {
