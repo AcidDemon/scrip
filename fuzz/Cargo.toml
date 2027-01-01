@@ -57,3 +57,10 @@ path = "fuzz_targets/fuzz_multipart.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz-proxy"
+path = "fuzz_targets/fuzz_proxy.rs"
+test = false
+doc = false
+bench = false
