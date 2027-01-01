@@ -372,8 +372,8 @@ const MAX_FORWARDED_HOPS: usize = 32;
 /// before `trusted` existed.
 ///
 /// An entry that does not parse, a walk longer than `MAX_FORWARDED_HOPS`, or
-/// a chain of nothing but trusted hops gives the peer, never a partly read
-/// value.
+/// a chain of nothing but trusted hops off loopback gives the peer, never a
+/// partly read value.
 ///
 /// Peer and entries are canonicalized: an IPv4-mapped ::ffff:a.b.c.d must
 /// come out as its v4 address so v4 networks, bans and the loopback test
