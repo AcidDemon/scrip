@@ -175,6 +175,18 @@ test("black and white text on the backgrounds ls gives special files reads at 3:
   assert.deepEqual(low, []);
 });
 
+test("grey text on black keeps its grey and reads at 3:1 or more", async () => {
+  const low = [];
+  for (const t of await pickerThemes()) {
+    const s = shown(t, { fg: 8, bg: 0 });
+    assert.deepEqual(s.classes, ["ansi-fg-8", "ansi-bg-0"], t.name);
+    assert.equal(s.text, shown(t, { fg: 8 }).text, `${t.name}: grey on black is ${s.text}`);
+    const r = contrast(s.text, s.back);
+    if (r < 3) low.push(`${t.name}: 8 on 0, ${s.text} on ${s.back}, is ${fmt(r)}`);
+  }
+  assert.deepEqual(low, []);
+});
+
 test("the coloured text ls draws on a background reads at 3:1 or more", async () => {
   // Broken links 40;31, pipes and devices 40;33 (npm's ERR! is 31;40), and
   // folders anyone may write to 34;42, which no green can carry on the dark

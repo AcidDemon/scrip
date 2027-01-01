@@ -78,10 +78,11 @@
     // colours and the text styles, and inline colours for the rest. Every
     // class name is fixed here and every inline colour is three integers.
     // On a base background, black and white text (0, 7, 8, 15) take the
-    // black and the white of view.css that read on it. Inverse swaps the
-    // colours and draws a missing one with -rev, GitHub's colours for a dark
-    // or a light theme; missing text on a base background takes the text
-    // colour of that background instead.
+    // black and the white of view.css that read on it, except grey (8) on
+    // black, which keeps its grey. Inverse swaps the colours and draws a
+    // missing one with -rev, GitHub's colours for a dark or a light theme;
+    // missing text on a base background takes the text colour of that
+    // background instead.
     ansiLook: function (style) {
       var fg = style.fg, bg = style.bg, cls = [];
       if (style.inverse === true) {
@@ -92,7 +93,7 @@
       }
       var look = { className: "", color: "", background: "" };
       var onBase = baseColour(bg);
-      if (onBase && (fg === 0 || fg === 8)) cls.push("ansi-fg-black");
+      if (onBase && (fg === 0 || (fg === 8 && bg !== 0))) cls.push("ansi-fg-black");
       else if (onBase && (fg === 7 || fg === 15)) cls.push("ansi-fg-white");
       else if (baseColour(fg)) cls.push("ansi-fg-" + fg); else look.color = rgb(fg);
       if (onBase) cls.push("ansi-bg-" + bg); else look.background = rgb(bg);
