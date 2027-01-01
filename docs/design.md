@@ -370,9 +370,13 @@ view.js builds one `.line` per line and one span per run with `createElement`
 and `textContent`. A row leaves out every carriage return, and a row that is
 then empty or holds only form feeds ends in a newline, so it keeps the height
 of a line. The 16 base colours are classes in `view.css`, one palette for the
-light themes and one for the dark. The rest of the 256-colour table and true
-colour are set through `element.style` from three integers the parser
-computed; the CSP allows that, while it forbids a `style` attribute in markup.
+light themes and one for the dark, and the backgrounds have colours of their
+own. A background also sets the colour of the text on it, white or black,
+whichever reads better, and black or white text on a background is drawn in
+pure black or white. `tests/js/palette.test.js` checks the contrast in every
+theme. The rest of the 256-colour table and true colour are set through
+`element.style` from three integers the parser computed; the CSP allows that,
+while it forbids a `style` attribute in markup.
 No text from a paste becomes part of a class name or a colour. Colours are
 drawn only under the highlighting limits and up to 50,000 runs; past either,
 the text shows without its sequences, the way any large paste does. Rendering

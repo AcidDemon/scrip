@@ -77,18 +77,25 @@
     // How a run of ansi.js looks: the classes of view.css for the base
     // colours and the text styles, and inline colours for the rest. Every
     // class name is fixed here and every inline colour is three integers.
-    // Inverse swaps the colours; a default one becomes the theme's own.
+    // On a base background, black and white text (0, 7, 8, 15) take the
+    // black and the white of view.css that read on it. Inverse swaps the
+    // colours and draws a missing one with -rev, GitHub's colours for a dark
+    // or a light theme; missing text on a base background takes the text
+    // colour of that background instead.
     ansiLook: function (style) {
       var fg = style.fg, bg = style.bg, cls = [];
       if (style.inverse === true) {
         fg = style.bg;
         bg = style.fg;
-        if (fg === null) cls.push("ansi-fg-rev");
+        if (fg === null && !baseColour(bg)) cls.push("ansi-fg-rev");
         if (bg === null) cls.push("ansi-bg-rev");
       }
       var look = { className: "", color: "", background: "" };
-      if (baseColour(fg)) cls.push("ansi-fg-" + fg); else look.color = rgb(fg);
-      if (baseColour(bg)) cls.push("ansi-bg-" + bg); else look.background = rgb(bg);
+      var onBase = baseColour(bg);
+      if (onBase && (fg === 0 || fg === 8)) cls.push("ansi-fg-black");
+      else if (onBase && (fg === 7 || fg === 15)) cls.push("ansi-fg-white");
+      else if (baseColour(fg)) cls.push("ansi-fg-" + fg); else look.color = rgb(fg);
+      if (onBase) cls.push("ansi-bg-" + bg); else look.background = rgb(bg);
       if (style.bold === true) cls.push("ansi-bold");
       if (style.dim === true) cls.push("ansi-dim");
       if (style.italic === true) cls.push("ansi-italic");
