@@ -1,8 +1,21 @@
 use scrip::policy::BanList;
-use scrip::store::{RoomOutcome, Store};
+use scrip::protocol::EndReason;
+use scrip::store::{NewPaste, RoomOutcome, Store, StoredPaste};
 
 mod support;
 use support::far;
+
+/// A live row from ::1 with every option at its default.
+fn row<'a>(slug: &'a str, body: &'a [u8]) -> NewPaste<'a> {
+    NewPaste {
+        slug,
+        body,
+        source_ip: "::1",
+        created_at: 1,
+        expires_at: far(),
+        ..Default::default()
+    }
+}
 
 fn temp_store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
@@ -670,8 +683,11 @@ fn migration_resumes_a_half_applied_backfill() {
 #[test]
 fn burn_paste_claims_exactly_once_and_hides_from_plain_reads() {
     let (_d, s) = temp_store();
-    s.insert_paste_opts("burn0001", b"secret", "::1", 1, far(), true, None)
-        .unwrap();
+    s.insert_paste_opts(NewPaste {
+        burn: true,
+        ..row("burn0001", b"secret")
+    })
+    .unwrap();
     // the plain read path must never serve a burn row
     assert_eq!(s.get_paste("burn0001").unwrap(), None);
     assert_eq!(s.burn_status("burn0001").unwrap(), Some(true));
@@ -683,8 +699,11 @@ fn burn_paste_claims_exactly_once_and_hides_from_plain_reads() {
 #[test]
 fn concurrent_burn_claims_yield_exactly_one_body() {
     let (_d, s) = temp_store();
-    s.insert_paste_opts("race0001", b"x", "::1", 1, far(), true, None)
-        .unwrap();
+    s.insert_paste_opts(NewPaste {
+        burn: true,
+        ..row("race0001", b"x")
+    })
+    .unwrap();
     let wins: usize = std::thread::scope(|scope| {
         (0..16)
             .map(|_| {
@@ -712,8 +731,11 @@ fn claim_burn_leaves_normal_pastes_alone() {
 #[test]
 fn delete_by_token_needs_the_exact_hash() {
     let (_d, s) = temp_store();
-    s.insert_paste_opts("tok00001", b"x", "::1", 1, far(), false, Some(b"hash-a"))
-        .unwrap();
+    s.insert_paste_opts(NewPaste {
+        delete_token_hash: Some(b"hash-a"),
+        ..row("tok00001", b"x")
+    })
+    .unwrap();
     s.insert_paste("old00001", b"y", "::1", 1, far()).unwrap(); // NULL hash
     assert!(!s.delete_by_token("tok00001", b"hash-b").unwrap());
     assert!(s.exists("tok00001").unwrap());
@@ -730,10 +752,17 @@ fn delete_by_token_needs_the_exact_hash() {
 fn burn_and_token_deletes_keep_the_size_cache_honest() {
     let (_d, s) = temp_store();
     let empty = s.total_size();
-    s.insert_paste_opts("burn0001", &[0u8; 100], "::1", 1, far(), true, Some(b"h1"))
-        .unwrap();
-    s.insert_paste_opts("tok00001", &[0u8; 100], "::1", 1, far(), false, Some(b"h2"))
-        .unwrap();
+    s.insert_paste_opts(NewPaste {
+        burn: true,
+        delete_token_hash: Some(b"h1"),
+        ..row("burn0001", &[0u8; 100])
+    })
+    .unwrap();
+    s.insert_paste_opts(NewPaste {
+        delete_token_hash: Some(b"h2"),
+        ..row("tok00001", &[0u8; 100])
+    })
+    .unwrap();
     assert!(s.total_size() > empty);
     s.claim_burn("burn0001").unwrap().unwrap();
     assert!(s.delete_by_token("tok00001", b"h2").unwrap());
@@ -771,13 +800,124 @@ fn paste_options_migration_upgrades_an_old_db() {
     assert_eq!(s.burn_status("oldpaste").unwrap(), Some(false));
     assert_eq!(s.get_paste("oldpaste").unwrap().unwrap(), b"a");
     assert!(!s.delete_by_token("oldpaste", b"anything").unwrap());
+    assert_eq!(
+        s.get_stored("oldpaste").unwrap().unwrap().ended,
+        EndReason::Eof
+    );
     // new-style rows work in the upgraded db
-    s.insert_paste_opts("newburn1", b"b", "::1", 1, far(), true, Some(b"h"))
-        .unwrap();
+    s.insert_paste_opts(NewPaste {
+        burn: true,
+        delete_token_hash: Some(b"h"),
+        ..row("newburn1", b"b")
+    })
+    .unwrap();
     assert_eq!(s.claim_burn("newburn1").unwrap().unwrap(), b"b");
     // reopening reruns the migration harmlessly
     drop(s);
     Store::open(&path).unwrap();
+}
+
+/// A v0.2.2 database has every paste column but `ended`. Opening it adds
+/// the column, its rows read as ended by EOF, and a second open is a no-op.
+#[test]
+fn ended_migration_upgrades_a_v0_2_2_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE paste (
+              slug       TEXT    PRIMARY KEY,
+              body       BLOB    NOT NULL,
+              size       INTEGER NOT NULL,
+              created_at INTEGER NOT NULL,
+              expires_at INTEGER NOT NULL,
+              source_ip  TEXT,
+              source_key TEXT,
+              burn       INTEGER NOT NULL DEFAULT 0,
+              delete_token_hash BLOB
+            ) STRICT;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO paste (slug, body, size, created_at, expires_at, source_ip, source_key, burn)
+             VALUES ('oldplain', x'61', 1, 1, ?1, '::1', '::1', 0),
+                    ('oldburn0', x'62', 1, 1, ?1, '::1', '::1', 1)",
+            [far()],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(
+        s.get_stored("oldplain").unwrap().unwrap(),
+        StoredPaste {
+            body: b"a".to_vec(),
+            ended: EndReason::Eof
+        }
+    );
+    assert_eq!(
+        s.claim_burn_stored("oldburn0").unwrap().unwrap(),
+        StoredPaste {
+            body: b"b".to_vec(),
+            ended: EndReason::Eof
+        }
+    );
+    s.insert_paste_opts(NewPaste {
+        ended: EndReason::IdleTimeout,
+        ..row("newidle0", b"c")
+    })
+    .unwrap();
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(
+        s.get_stored("newidle0").unwrap().unwrap().ended,
+        EndReason::IdleTimeout
+    );
+    assert_eq!(
+        s.get_stored("oldplain").unwrap().unwrap().ended,
+        EndReason::Eof
+    );
+}
+
+/// Both read paths hand back the end reason the row was stored with, and
+/// the body-only wrappers still return the same bytes.
+#[test]
+fn stored_paste_carries_the_end_reason() {
+    let (_d, s) = temp_store();
+    for (slug, ended) in [
+        ("eof00000", EndReason::Eof),
+        ("idle0000", EndReason::IdleTimeout),
+        ("dead0000", EndReason::TotalDeadline),
+    ] {
+        s.insert_paste_opts(NewPaste {
+            ended,
+            ..row(slug, b"body")
+        })
+        .unwrap();
+        assert_eq!(
+            s.get_stored(slug).unwrap().unwrap(),
+            StoredPaste {
+                body: b"body".to_vec(),
+                ended
+            }
+        );
+        assert_eq!(s.get_paste(slug).unwrap().unwrap(), b"body");
+    }
+    s.insert_paste_opts(NewPaste {
+        burn: true,
+        ended: EndReason::TotalDeadline,
+        ..row("burndead", b"gone")
+    })
+    .unwrap();
+    assert_eq!(s.get_stored("burndead").unwrap(), None);
+    assert_eq!(
+        s.claim_burn_stored("burndead").unwrap().unwrap(),
+        StoredPaste {
+            body: b"gone".to_vec(),
+            ended: EndReason::TotalDeadline
+        }
+    );
+    assert_eq!(s.claim_burn_stored("burndead").unwrap(), None);
 }
 
 /// Old body frames remain in the WAL until a checkpoint, even with
@@ -797,10 +937,16 @@ fn routine_deletes_leave_no_body_bytes_in_the_wal() {
     let burned: &[u8] = b"BURNED-9a2f1c-DISTINCTIVE-BODY";
     let revoked: &[u8] = b"REVOKED-4c8e7b-DISTINCTIVE-BODY";
     let expired: &[u8] = b"EXPIRED-1b7d3e-DISTINCTIVE-BODY";
-    s.insert_paste_opts("burnrow0", burned, "::1", 1, far(), true, None)
-        .unwrap();
-    s.insert_paste_opts("tokenrow", revoked, "::1", 1, far(), false, Some(b"hash"))
-        .unwrap();
+    s.insert_paste_opts(NewPaste {
+        burn: true,
+        ..row("burnrow0", burned)
+    })
+    .unwrap();
+    s.insert_paste_opts(NewPaste {
+        delete_token_hash: Some(b"hash"),
+        ..row("tokenrow", revoked)
+    })
+    .unwrap();
     s.insert_paste("expirerw", expired, "::1", 1, 2).unwrap();
 
     // sanity: the bodies really reach the disk, or the assertions below
@@ -884,7 +1030,11 @@ fn burning_a_paste_restarts_the_wal_immediately() {
         .as_secs() as i64;
     let secret = vec![b'S'; 64 * 1024];
     assert!(s
-        .insert_paste_opts("burnme00", &secret, "::1", now, far(), true, None)
+        .insert_paste_opts(NewPaste {
+            burn: true,
+            created_at: now,
+            ..row("burnme00", &secret)
+        })
         .unwrap());
 
     let wal = path.with_extension("db-wal");
@@ -912,15 +1062,11 @@ fn a_token_delete_restarts_the_wal_immediately() {
     let token_hash: &[u8] = b"stand-in for the token hash";
     let secret = vec![b'T'; 64 * 1024];
     assert!(s
-        .insert_paste_opts(
-            "tokendel",
-            &secret,
-            "::1",
-            now,
-            far(),
-            false,
-            Some(token_hash)
-        )
+        .insert_paste_opts(NewPaste {
+            delete_token_hash: Some(token_hash),
+            created_at: now,
+            ..row("tokendel", &secret)
+        })
         .unwrap());
 
     let wal = path.with_extension("db-wal");

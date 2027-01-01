@@ -57,12 +57,25 @@ which lets `cat f | nc host 9999` finish without an explicit EOF. scrip's read
 loop has these rules:
 
 - Idle timeout, 5s. Silence ends the read, and what arrived is the paste.
+  The row records `ended = 1`.
 - Total deadline, 30s from accept, whatever the drip rate. Both timeouts
   are needed. An idle timeout on its own lets one connection send a byte every
-  4.9 seconds forever, which is the hole fiche has.
+  4.9 seconds forever, which is the hole fiche has. What arrived is the paste,
+  and the row records `ended = 2`. When both timers fall on the same instant,
+  the deadline wins.
 - Size cap, 512 KiB by default. Going over stores nothing and replies with
   an error line.
-- EOF, the client shutting down its write side, ends the read normally.
+- EOF, the client shutting down its write side, ends the read normally, with
+  `ended = 0`.
+
+A timeout does not prove the paste was cut: a netcat that never closes its
+write side also ends on the idle timeout, with the whole paste. So the row
+records which of the three ended the read and says no more than "may be
+incomplete". The viewer shows a notice, `/raw` sends `X-Scrip-Incomplete: idle`
+or `deadline`, and the stored log line appends `ended by the idle timeout: may
+be incomplete` or `ended by the total deadline: may be incomplete`. The reply
+line is the same in all three cases. The HTTP path always records EOF: a slow
+request ends in a 504 and stores nothing.
 
 On success the server writes `<base_url>/<slug>\n` with no trailing NUL (fiche
 sends one), shuts down its write side, drains whatever the client is still
@@ -118,7 +131,8 @@ CREATE TABLE paste (
   source_ip  TEXT,
   source_key TEXT,             -- the /32 or /64 source_ip keys as
   burn       INTEGER NOT NULL DEFAULT 0,
-  delete_token_hash BLOB       -- SHA-256 of the token handed to the uploader
+  delete_token_hash BLOB,      -- SHA-256 of the token handed to the uploader
+  ended      INTEGER NOT NULL DEFAULT 0  -- 0 EOF, 1 idle timeout, 2 total deadline
 ) STRICT;
 
 CREATE TABLE ban (
@@ -210,7 +224,8 @@ public interface.
 ```
 GET  /              landing page
 GET  /<slug>        viewer shell, text/html
-GET  /raw/<slug>    text/plain; charset=utf-8
+GET  /raw/<slug>    text/plain; charset=utf-8, plus X-Scrip-Incomplete: idle
+                    or deadline when a timeout ended the TCP upload
 POST /              body is the paste, returns the URL and X-Delete-Token
 DELETE /<slug>      X-Delete-Token authorizes; a wrong token is a 404
 GET  /assets/*      embedded static files, ban-checked but not rate-limited

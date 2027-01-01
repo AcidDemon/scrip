@@ -360,6 +360,21 @@
     return n + " B";
   }
 
+  // X-Scrip-Incomplete names the timeout that ended a TCP upload. Only the
+  // two known values show a notice, and only as the fixed text below.
+  var INCOMPLETE = {
+    idle: "This upload ended on a timeout, not when the sender closed the " +
+      "connection, so it may be incomplete. With netcat, -N or -q1 closes it.",
+    deadline: "This upload reached the time limit for one paste and was cut off there."
+  };
+
+  function showIncomplete(value) {
+    var note = document.getElementById("incomplete");
+    if (!note || !Object.prototype.hasOwnProperty.call(INCOMPLETE, value)) return;
+    note.textContent = INCOMPLETE[value];
+    note.hidden = false;
+  }
+
   function render() {
     c.className = "";
     c.textContent = raw;
@@ -417,7 +432,7 @@
   });
 
   fetch("/raw/" + slug)
-    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.text(); })
+    .then(function (r) { if (!r.ok) throw new Error(r.status); showIncomplete(r.headers.get("X-Scrip-Incomplete")); return r.text(); })
     .then(function (t) {
       raw = t;
       render();
