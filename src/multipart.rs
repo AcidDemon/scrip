@@ -25,7 +25,9 @@ pub enum Error {
     NoPart,
     BareLf,
     HeadersTooLong,
-    BadHeader,
+    NoColon,
+    NoBlankLine,
+    OpenFilename,
     NotFormData,
     BadEncoding,
     NoClosing,
@@ -38,16 +40,24 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Error::NoBoundary => "multipart upload without a boundary parameter",
-            Error::BadBoundary => "multipart boundary must be 1 to 70 characters allowed by RFC 2046",
+            Error::BadBoundary => {
+                "multipart boundary must be 1 to 70 characters allowed by RFC 2046"
+            }
             Error::NoOpening => "multipart body does not start with its boundary",
             Error::NoPart => "multipart body has no part",
             Error::BareLf => "multipart lines must end in CRLF, not a bare LF",
             Error::HeadersTooLong => "multipart part headers are over 1 KiB",
-            Error::BadHeader => "multipart part has a header line without a colon or no blank line after its headers",
+            Error::NoColon => "multipart part has a header line without a colon",
+            Error::NoBlankLine => "multipart part headers are not followed by a blank line",
+            Error::OpenFilename => "multipart filename has no closing quote",
             Error::NotFormData => "multipart part needs Content-Disposition: form-data",
-            Error::BadEncoding => "multipart Content-Transfer-Encoding must be binary, 8bit or 7bit",
+            Error::BadEncoding => {
+                "multipart Content-Transfer-Encoding must be binary, 8bit or 7bit"
+            }
             Error::NoClosing => "multipart body has no closing boundary",
-            Error::BadDelimiter => "multipart boundary line has extra characters after the boundary",
+            Error::BadDelimiter => {
+                "multipart boundary line has extra characters after the boundary"
+            }
             Error::SecondPart => "one file per upload: the body has a second part",
             Error::TrailingData => "multipart body has data after its closing boundary",
         })
@@ -89,7 +99,7 @@ pub fn parse<'a>(content_type: &[u8], body: &'a [u8]) -> Result<Part<'a>, Error>
     // The search starts after the blank line, never on it: a file that
     // begins with "--boundary" is data.
     let Some(at) = find_delimiter(&body[data_start..], boundary) else {
-        return Err(if find_bare_lf_delimiter(&body[data_start..], boundary) {
+        return Err(if ends_in_bare_lf_closing(&body[data_start..], boundary) {
             Error::BareLf
         } else {
             Error::NoClosing
@@ -155,7 +165,7 @@ fn headers(body: &[u8], start: usize) -> Result<(usize, Option<&[u8]>), Error> {
             return Err(if window.len() > MAX_HEADER_BLOCK {
                 Error::HeadersTooLong
             } else {
-                Error::BadHeader
+                Error::NoBlankLine
             });
         };
         let nl = pos + nl;
@@ -171,10 +181,7 @@ fn headers(body: &[u8], start: usize) -> Result<(usize, Option<&[u8]>), Error> {
         if pos > MAX_HEADER_BLOCK {
             return Err(Error::HeadersTooLong);
         }
-        let colon = line
-            .iter()
-            .position(|&b| b == b':')
-            .ok_or(Error::BadHeader)?;
+        let colon = line.iter().position(|&b| b == b':').ok_or(Error::NoColon)?;
         let name = line[..colon].trim_ascii();
         let value = &line[colon + 1..];
         if name.eq_ignore_ascii_case(b"content-disposition") {
@@ -205,7 +212,7 @@ fn form_data(value: &[u8]) -> Result<Option<&[u8]>, Error> {
     }
     for (name, v) in Params(rest) {
         if name.eq_ignore_ascii_case(b"filename") {
-            return v.map(Some).ok_or(Error::BadHeader);
+            return v.map(Some).ok_or(Error::OpenFilename);
         }
     }
     Ok(None)
@@ -218,11 +225,15 @@ fn find_delimiter(hay: &[u8], boundary: &[u8]) -> Option<usize> {
         .position(|w| w.starts_with(b"\r\n--") && &w[4..] == boundary)
 }
 
-/// A closing line written with bare LF, to name the fault better.
-fn find_bare_lf_delimiter(hay: &[u8], boundary: &[u8]) -> bool {
-    let len = 3 + boundary.len();
-    hay.windows(len)
-        .any(|w| w.starts_with(b"\n--") && &w[3..] == boundary)
+/// True when `hay` ends in a closing line written with a bare LF, to name the
+/// fault better. Lookalikes earlier in the data do not count.
+fn ends_in_bare_lf_closing(hay: &[u8], boundary: &[u8]) -> bool {
+    let t = hay.strip_suffix(b"\n").unwrap_or(hay);
+    let t = t.strip_suffix(b"\r").unwrap_or(t);
+    t.strip_suffix(b"--")
+        .and_then(|t| t.strip_suffix(boundary))
+        .and_then(|t| t.strip_suffix(b"\n--"))
+        .is_some()
 }
 
 /// `; name=value; name="quoted value"` pairs. A value is `None` when its
@@ -474,11 +485,22 @@ line one\nline two\n\
             parse(b"multipart/form-data; boundary=xyz", body),
             Err(Error::BareLf)
         );
-        // Closing line with a bare LF.
+        // Closing line with a bare LF, with and without a lookalike before it.
         let body = b"--xyz\r\nContent-Disposition: form-data\r\n\r\nhi\n--xyz--\n";
         assert_eq!(
             parse(b"multipart/form-data; boundary=xyz", body),
             Err(Error::BareLf)
+        );
+        let body = b"--xyz\r\nContent-Disposition: form-data\r\n\r\na\n--xyz\nb\n--xyz--";
+        assert_eq!(
+            parse(b"multipart/form-data; boundary=xyz", body),
+            Err(Error::BareLf)
+        );
+        // A lookalike in a file whose closing line is missing is no bare LF.
+        let body = b"--xyz\r\nContent-Disposition: form-data\r\n\r\na\n--xyz\nb";
+        assert_eq!(
+            parse(b"multipart/form-data; boundary=xyz", body),
+            Err(Error::NoClosing)
         );
     }
 
@@ -542,13 +564,17 @@ line one\nline two\n\
         );
         assert_eq!(parse(ct, &attachment), Err(Error::NotFormData));
         let no_colon = envelope("xyz", &format!("{DISP}garbage\r\n"), b"hi");
-        assert_eq!(parse(ct, &no_colon), Err(Error::BadHeader));
+        assert_eq!(parse(ct, &no_colon), Err(Error::NoColon));
         let unclosed = envelope(
             "xyz",
             "Content-Disposition: form-data; filename=\"a\r\n",
             b"hi",
         );
-        assert_eq!(parse(ct, &unclosed), Err(Error::BadHeader));
+        assert_eq!(parse(ct, &unclosed), Err(Error::OpenFilename));
+        assert_eq!(
+            Error::OpenFilename.to_string(),
+            "multipart filename has no closing quote"
+        );
         for enc in ["binary", "8BIT", " 7bit "] {
             let h = format!("{DISP}Content-Transfer-Encoding:{enc}\r\n");
             assert_eq!(
@@ -604,7 +630,7 @@ line one\nline two\n\
         }
         // No blank line after the headers.
         let body = b"--xyz\r\nContent-Disposition: form-data\r\n";
-        assert_eq!(parse(ct, body), Err(Error::BadHeader));
+        assert_eq!(parse(ct, body), Err(Error::NoBlankLine));
     }
 
     proptest! {
