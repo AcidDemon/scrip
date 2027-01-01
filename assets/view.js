@@ -238,12 +238,17 @@
   // A burn paste opens waiting: nothing is fetched until the reader clicks
   // its button, whose POST is the paste's one read, and no key acts until
   // the paste is shown. Its raw link stays hidden: before that read it
-  // would use the paste up, and after it the paste is gone.
+  // would use the paste up, and after it the paste is gone. The bar is
+  // hidden too, here as well as in view.css, which may not be applied.
   var burn = "burn" in document.body.dataset;
   var waiting = burn;
   var rawLink = document.getElementById("rawlink");
-  if (burn) rawLink.hidden = true;
-  else rawLink.href = "/raw/" + slug;
+  if (burn) {
+    rawLink.hidden = true;
+    bar.hidden = true;
+  } else {
+    rawLink.href = "/raw/" + slug;
+  }
 
   var linesBtn = document.getElementById("linestoggle");
   var linesOn = storageGet("scrip-lines") !== "off";
@@ -643,11 +648,13 @@
   // Fetches the paste and shows it: with GET as soon as the page of a
   // normal paste loads, with POST when the button of a burn paste is clicked.
   function load(method) {
+    var burned = false;
+    var incomplete = null;
     fetch("/raw/" + slug, { method: method })
       .then(function (r) {
         if (!r.ok) throw new Error(r.status);
-        var burned = r.headers.get("X-Scrip-Burn") === "1";
-        showNotices(burned, r.headers.get("X-Scrip-Incomplete"));
+        burned = r.headers.get("X-Scrip-Burn") === "1";
+        incomplete = r.headers.get("X-Scrip-Incomplete");
         // A paste that this read deleted has no time left to show.
         expiry = burned ? "" : lib.expiresIn(r.headers.get("X-Scrip-Expires"),
           lib.serverNow(r.headers.get("Date"), Date.now()));
@@ -655,9 +662,12 @@
       })
       .then(function (t) {
         raw = t;
-        // The bar and the keys of a burn paste wait for the paste.
+        // The bar and the keys of a burn paste wait for the paste, and so
+        // do the notices: a body that breaks off leaves nothing to copy.
         waiting = false;
+        bar.hidden = false;
         delete document.body.dataset.burn;
+        showNotices(burned, incomplete);
         readAnsi();
         render();
         wireAnchors();

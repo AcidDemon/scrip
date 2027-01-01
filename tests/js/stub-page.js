@@ -104,6 +104,8 @@ function stubElement(tag = "div") {
 // window.open got. With copyFails the clipboard refuses every write and
 // `copied` stays empty. With burn the page is the one a burn paste gets:
 // data-burn on the body and the button hidden, as the server sends them.
+// With bodyFails the headers arrive and reading the body fails, as when
+// the connection breaks.
 async function openPaste({
   body,
   headers = {},
@@ -114,6 +116,7 @@ async function openPaste({
   localMs = Date.now(),
   ansi = true,
   copyFails = false,
+  bodyFails = false,
   detect = "python",
   burn = false,
 }) {
@@ -211,7 +214,7 @@ async function openPaste({
         ok: status >= 200 && status < 300,
         status,
         headers: new Headers(headers),
-        text: () => Promise.resolve(body),
+        text: () => (bodyFails ? Promise.reject(new TypeError("network error")) : Promise.resolve(body)),
       });
     },
     Promise,

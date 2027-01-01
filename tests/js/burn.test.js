@@ -170,3 +170,35 @@ test("with burn only the text for a 404 changes", () => {
     assert.equal(loadErrorText(404, burn), loadErrorText(404), String(burn));
   }
 });
+
+test("the script hides the bar until the paste is shown", async () => {
+  const page = await openBurn();
+  assert.equal(page.elements.bar.hidden, true, "while the page waits");
+  await clickRead(page);
+  assert.equal(page.elements.bar.hidden, false, "with the paste");
+  const gone = await openBurn({ status: 404 });
+  await clickRead(gone);
+  assert.equal(gone.elements.bar.hidden, true, "after a 404");
+});
+
+test("a burn read whose body breaks off shows no notice and keeps the bar hidden", async () => {
+  const page = await openBurn({ bodyFails: true });
+  await clickRead(page);
+  assert.equal(page.elements.c.textContent, loadErrorText());
+  const note = page.elements.incomplete;
+  assert.equal(note === undefined || note.hidden, true, "no notice is shown");
+  assert.doesNotMatch(note ? note.textContent : "", /Copy or download it now/);
+  assert.equal(page.elements.bar.hidden, true);
+  assert.equal(page.body.dataset.burn, "", "the bar stays away");
+});
+
+test("a normal paste shows the notice of an incomplete upload with its text", async () => {
+  const headers = { "X-Scrip-Incomplete": "idle" };
+  const page = await openPaste({ body: "cut\n", headers });
+  assert.equal(page.elements.incomplete.textContent, IDLE);
+  assert.equal(page.elements.incomplete.hidden, false);
+  const broken = await openPaste({ body: "cut\n", headers, bodyFails: true });
+  assert.equal(broken.elements.c.textContent, loadErrorText());
+  const note = broken.elements.incomplete;
+  assert.equal(note === undefined || note.hidden, true, "no notice is shown");
+});
