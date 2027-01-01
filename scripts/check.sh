@@ -43,6 +43,7 @@ tooled() {                                # tooled <label> <binary> <nixpkg> <cm
 step "cargo fmt"    cargo fmt --check
 step "cargo clippy" cargo clippy --all-targets -- -D warnings
 step "cargo test"   cargo test --locked
+step "viewer test files" ls tests/js/*.test.js
 tooled "viewer tests" node nodejs node --test tests/js/*.test.js
 # cargo fuzz has no --locked flag, so check the fuzz lockfile separately.
 step "fuzz lockfile" sh -c 'cd fuzz && cargo metadata --locked --format-version 1 >/dev/null'

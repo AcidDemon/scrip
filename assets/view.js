@@ -1,6 +1,6 @@
 (function () {
-  // Keep "plain" first, then sort the bundled languages. An unavailable
-  // language would silently fall back to auto-detection.
+  // Bundled languages, sorted; LANGS below puts "plain" first. An
+  // unavailable language would silently fall back to auto-detection.
   var LANGS_REST = ["bash", "c", "cpp", "csharp", "css", "diff", "go", "graphql",
     "java", "javascript", "json", "kotlin", "less", "log", "lua", "makefile",
     "markdown", "nix", "objectivec", "perl", "php", "python", "r", "ruby", "rust",
