@@ -108,7 +108,7 @@ impl Default for Config {
 }
 
 /// Matches `^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$`.
-fn base_url_is_shell_safe(s: &str) -> bool {
+pub(crate) fn base_url_is_shell_safe(s: &str) -> bool {
     let Some(mut rest) = s
         .strip_prefix("https://")
         .or_else(|| s.strip_prefix("http://"))

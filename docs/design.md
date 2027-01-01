@@ -316,6 +316,8 @@ POST /              body is the paste, or the file of a multipart/form-data
                     with expires_at in Unix seconds; errors stay plain text
 DELETE /<slug>      X-Delete-Token authorizes; a wrong token is a 404
 GET  /assets/*      embedded static files, ban-checked but not rate-limited
+GET  /assets/scrip  the command line client, text/plain; charset=utf-8, with
+                    base_url as its default server when base_url allows it
 GET  /healthz       200, no body
 ```
 
@@ -338,6 +340,25 @@ paste itself, raw body or file, is held to `max_paste_bytes` and is a 413 above
 it. Every other content type is stored as received, including
 `application/x-www-form-urlencoded`, because `curl --data-binary @file` sends
 that type too.
+
+`client/scrip`, the command line client, is a POSIX `sh` script that needs
+only curl. It is compiled in and served at `/assets/scrip`. The server writes
+its `base_url` between the quotes of the script's `default_url=''` line only
+when `base_url` matches `^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$`,
+the check behind `tcp_delete_hint`, because nothing that could end a
+single-quoted shell word gets through it. Otherwise the line stays empty and
+the user sets `SCRIP_URL`, which the script checks against the same pattern.
+A paste asks for the JSON reply, and one `sed` expression takes it apart: the
+keys in the order the server writes them, each value held to the characters
+it can contain, a token of 32 hex digits and an expiry of at most 12 digits.
+A reply of any other shape is an error, and the token file stays as it was.
+Values from the server are printed or written to that file, never run and
+never used to build a path. The file is rewritten through a temporary file in
+the same folder and a rename, under `umask 077` and a `mkdir` lock, so two
+runs that finish together keep both lines. Tokens, links and replies reach
+other programs only through here-documents, and the delete is a curl config
+read from standard input (`-K -`). Every local user can read the arguments of
+a running program, and some shells run `printf` as a program of its own.
 
 This origin serves anonymous hostile content, so the viewer is built defensively:
 
@@ -421,6 +442,7 @@ it.
 | property (proptest) | any chunking reassembles byte-identical, a file without CRLF and its boundary in it leaves a multipart upload byte-identical, slug distribution passes chi-square, the bucket never exceeds burst or goes negative, CIDR containment agrees with a reference implementation, a leading line always disarms the probe check |
 | integration | store against a temp DB: concurrent inserts on the PRIMARY KEY, quota refusal at the boundary, the reaper deleting exactly the expired rows |
 | API contract | the router on an ephemeral port: status codes, content types, CSP and nosniff on every response, the slug gate, 413 on oversize bodies |
+| client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token in the arguments of any program |
 | end-to-end | the release binary as a child process, driven over real sockets, including misbehaving clients, SIGTERM mid-connection, and every startup failure mode |
 | security | traversal and injection slugs, ban enforcement timing, rate limits per /32 and per /64, slowloris, and an assertion that paste bytes never reach a `text/html` body |
 | fuzz | cargo-fuzz over the read loop, slug routing, the TOML loader, duration parsing, X-Forwarded-For, the PROXY protocol parser, and the multipart parser |

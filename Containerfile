@@ -4,6 +4,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY assets ./assets
+COPY client ./client
 
 # musl targets link statically by default. Check with readelf before packaging.
 RUN target="$(rustc -vV | sed -n 's/^host: //p')" && \

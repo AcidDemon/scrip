@@ -49,6 +49,7 @@ const LANDING_CSS: &str = include_str!("../assets/landing.css");
 const VIEW_CSS: &str = include_str!("../assets/view.css");
 const LOG_JS: &str = include_str!("../assets/log.js");
 const ANSI_JS: &str = include_str!("../assets/ansi.js");
+const CLIENT: &str = include_str!("../client/scrip");
 
 /// How far a request body may run past max_paste_bytes.
 pub const ENVELOPE_ALLOWANCE: usize = 4096;
@@ -514,10 +515,30 @@ async fn landing(State(ctx): State<Arc<Ctx>>) -> Response {
     )
 }
 
+/// The command line client with this instance's address as its default
+/// server. The address goes between single quotes in a shell script, so it
+/// is written only when `base_url_is_shell_safe` rules out every character
+/// that could end them.
+fn client_script(base_url: &str) -> String {
+    if !crate::config::base_url_is_shell_safe(base_url) {
+        return CLIENT.to_string();
+    }
+    CLIENT.replacen(
+        "\ndefault_url=''\n",
+        &format!("\ndefault_url='{base_url}'\n"),
+        1,
+    )
+}
+
 /// Checks bans on first-party assets. Asset requests do not spend read
 /// tokens: a viewer can fetch up to eight, which would quickly exhaust the
 /// allowance for readers behind one NAT.
-async fn asset(Path(file): Path<String>, headers: HeaderMap, _gate: BanGate) -> Response {
+async fn asset(
+    State(ctx): State<Arc<Ctx>>,
+    Path(file): Path<String>,
+    headers: HeaderMap,
+    _gate: BanGate,
+) -> Response {
     match file.as_str() {
         "view.js" => mutable_asset_response(JS, VIEW_JS, &headers),
         "view.css" => mutable_asset_response(CSS, VIEW_CSS, &headers),
@@ -525,6 +546,7 @@ async fn asset(Path(file): Path<String>, headers: HeaderMap, _gate: BanGate) -> 
         "landing.css" => mutable_asset_response(CSS, LANDING_CSS, &headers),
         "log.js" => mutable_asset_response(JS, LOG_JS, &headers),
         "ansi.js" => mutable_asset_response(JS, ANSI_JS, &headers),
+        "scrip" => text(StatusCode::OK, client_script(&ctx.config.base_url)),
         _ => text(StatusCode::NOT_FOUND, "not found\n".into()),
     }
 }

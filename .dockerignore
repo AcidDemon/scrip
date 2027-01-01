@@ -6,3 +6,5 @@
 !src/**
 !assets/
 !assets/**
+!client/
+!client/**

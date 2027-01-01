@@ -30,6 +30,7 @@ jobs:
       - run: |
           ls tests/js/*.test.js
           node --test tests/js/*.test.js
+      - run: shellcheck client/scrip
 
   msrv:
     runs-on: ubuntu-latest
