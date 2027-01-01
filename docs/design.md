@@ -226,7 +226,8 @@ GET  /              landing page
 GET  /<slug>        viewer shell, text/html
 GET  /raw/<slug>    text/plain; charset=utf-8, plus X-Scrip-Incomplete: idle
                     or deadline when a timeout ended the TCP upload
-POST /              body is the paste, returns the URL and X-Delete-Token
+POST /              body is the paste, or the file of a multipart/form-data
+                    upload; returns the URL and X-Delete-Token
 DELETE /<slug>      X-Delete-Token authorizes; a wrong token is a 404
 GET  /assets/*      embedded static files, ban-checked but not rate-limited
 GET  /healthz       200, no body
@@ -236,6 +237,21 @@ Slug path parameters are checked against `^[a-z0-9]{1,16}$`, or exactly the
 26-character encryption token, before anything touches the store. Everything
 else is a 404. The stored id of an encrypted row is 64 hex characters, longer
 than either, so ciphertext can never be addressed by its id from a URL.
+
+A `POST /` whose `Content-Type` is `multipart/form-data`, in any letter case,
+is what `curl -F file=@x` sends, and scrip stores the data of its one part. The
+parser in `src/multipart.rs` is strict about the envelope: the body starts
+with the boundary, every envelope line ends in CRLF, the boundary is 1 to 70 of
+the characters RFC 2046 allows, and the part carries `Content-Disposition:
+form-data`. After the closing boundary only a CRLF may follow. It refuses a
+second part, part headers over 1 KiB, and a `Content-Transfer-Encoding` other
+than `binary`, `8bit` or `7bit`. Other part headers are ignored. A refusal is a
+400 with one line naming the fault, and nothing is stored. The request body may
+run 4096 bytes past `max_paste_bytes` to leave room for the envelope, but the
+paste itself, raw body or file, is held to `max_paste_bytes` and is a 413 above
+it. Every other content type is stored as received, including
+`application/x-www-form-urlencoded`, because `curl --data-binary @file` sends
+that type too.
 
 This origin serves anonymous hostile content, so the viewer is built defensively:
 
@@ -281,12 +297,12 @@ it.
 | layer | what it covers |
 | --- | --- |
 | unit | slug charset and length, token bucket arithmetic, CIDR matching, config precedence, ban expiry, scanner probe classification |
-| property (proptest) | any chunking reassembles byte-identical, slug distribution passes chi-square, the bucket never exceeds burst or goes negative, CIDR containment agrees with a reference implementation, a leading line always disarms the probe check |
+| property (proptest) | any chunking reassembles byte-identical, a file without CRLF and its boundary in it leaves a multipart upload byte-identical, slug distribution passes chi-square, the bucket never exceeds burst or goes negative, CIDR containment agrees with a reference implementation, a leading line always disarms the probe check |
 | integration | store against a temp DB: concurrent inserts on the PRIMARY KEY, quota refusal at the boundary, the reaper deleting exactly the expired rows |
 | API contract | the router on an ephemeral port: status codes, content types, CSP and nosniff on every response, the slug gate, 413 on oversize bodies |
 | end-to-end | the release binary as a child process, driven over real sockets, including misbehaving clients, SIGTERM mid-connection, and every startup failure mode |
 | security | traversal and injection slugs, ban enforcement timing, rate limits per /32 and per /64, slowloris, and an assertion that paste bytes never reach a `text/html` body |
-| fuzz | cargo-fuzz over the read loop, slug routing, the TOML loader, duration parsing, and X-Forwarded-For |
+| fuzz | cargo-fuzz over the read loop, slug routing, the TOML loader, duration parsing, X-Forwarded-For, and the multipart parser |
 | load | the release binary under 500 concurrent pastes and 1000 HTTP reads, asserting p99 and RSS |
 | soak | ten minutes of mixed load, asserting no fd or RSS growth and a clean SIGTERM |
 

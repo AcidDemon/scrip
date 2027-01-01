@@ -68,6 +68,9 @@ There is no netcat on the box, or the network only lets HTTPS out:
 curl --data-binary @main.rs https://paste.example.com/
 ```
 
+`curl -F file=@main.rs https://paste.example.com/` works as well. scrip stores
+the file, not the form curl wraps around it. One file per upload.
+
 Both write paths return the same thing, a URL on stdout.
 
 The TCP port refuses what port scanners send to identify a service: a first

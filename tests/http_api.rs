@@ -1260,3 +1260,167 @@ async fn http_uploads_never_carry_the_incomplete_header() {
     assert_eq!(st, 200);
     assert!(!h.contains_key("x-scrip-incomplete"), "{h:?}");
 }
+
+/// What curl 8.24.0 sends for `curl -F file=@f.txt`, byte for byte.
+const CURL_CT: &str =
+    "multipart/form-data; boundary=------------------------21Ct3LQ7lfqglceoISfKL9";
+const CURL_BODY: &[u8] = b"--------------------------21Ct3LQ7lfqglceoISfKL9\r\n\
+Content-Disposition: form-data; name=\"file\"; filename=\"f.txt\"\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+line one\nline two\n\
+\r\n\
+--------------------------21Ct3LQ7lfqglceoISfKL9--\r\n";
+
+fn multipart(data: &[u8]) -> Vec<u8> {
+    let mut b =
+        b"--xyz\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n".to_vec();
+    b.extend_from_slice(data);
+    b.extend_from_slice(b"\r\n--xyz--\r\n");
+    b
+}
+
+const XYZ: &str = "Content-Type: multipart/form-data; boundary=xyz\r\n";
+
+fn raw_of(port: u16, reply: &[u8]) -> Vec<u8> {
+    let url = String::from_utf8(reply.to_vec()).unwrap();
+    let slug = url.trim().rsplit('/').next().unwrap().to_string();
+    let (st, _, raw) = get(port, &format!("/raw/{slug}"));
+    assert_eq!(st, 200);
+    raw
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn curl_form_upload_stores_the_file() {
+    let sv = serve(|_| {}).await;
+    let (st, h, body) = post(sv.port, CURL_BODY, &format!("Content-Type: {CURL_CT}\r\n"));
+    assert_eq!(st, 200, "{:?}", String::from_utf8_lossy(&body));
+    assert!(body.starts_with(b"https://t.local/"), "{body:?}");
+    assert!(!h["x-delete-token"].is_empty());
+    assert_eq!(raw_of(sv.port, &body), b"line one\nline two\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn form_upload_media_type_ignores_case() {
+    let sv = serve(|_| {}).await;
+    let (st, _, body) = post(
+        sv.port,
+        &multipart(b"hi"),
+        "Content-Type: Multipart/Form-Data; Boundary=\"xyz\"\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(raw_of(sv.port, &body), b"hi");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_form_uploads_are_400_and_store_nothing() {
+    let sv = serve(|_| {}).await;
+    let two = b"--xyz\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n\
+--xyz\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\ntwo\r\n--xyz--\r\n";
+    let (st, _, body) = post(sv.port, two, XYZ);
+    assert_eq!(st, 400);
+    assert_eq!(body, b"one file per upload: the body has a second part\n");
+
+    let (st, _, body) = post(
+        sv.port,
+        &multipart(b"hi"),
+        "Content-Type: multipart/form-data\r\n",
+    );
+    assert_eq!(st, 400);
+    assert_eq!(body, b"multipart upload without a boundary parameter\n");
+
+    let mut open = multipart(b"hi");
+    open.truncate(open.len() - 11);
+    let (st, _, body) = post(sv.port, &open, XYZ);
+    assert_eq!(st, 400);
+    assert_eq!(body, b"multipart body has no closing boundary\n");
+
+    let (st, _, body) = post(sv.port, &multipart(b""), XYZ);
+    assert_eq!(st, 400);
+    assert_eq!(body, b"empty paste\n", "an empty part is an empty paste");
+
+    assert_eq!(
+        sv.ctx.store.total_size(),
+        0,
+        "a refused upload stored something"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_content_types_are_stored_as_received() {
+    let sv = serve(|_| {}).await;
+    for ct in [
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        "Content-Type: text/plain\r\n",
+        "Content-Type: multipart/mixed; boundary=------------------------21Ct3LQ7lfqglceoISfKL9\r\n",
+        "",
+    ] {
+        let (st, _, body) = post(sv.port, CURL_BODY, ct);
+        assert_eq!(st, 200, "{ct:?}");
+        assert_eq!(raw_of(sv.port, &body), CURL_BODY, "{ct:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn size_cap_applies_to_the_paste_not_the_envelope() {
+    let sv = serve(|c| {
+        c.max_paste_bytes = 100;
+        c.rate_burst = 100.0;
+    })
+    .await;
+    let at_cap = [7u8; 100];
+    let (st, _, body) = post(sv.port, &multipart(&at_cap), XYZ);
+    assert_eq!(st, 200, "a file of exactly max_paste_bytes, sent as a form");
+    assert_eq!(raw_of(sv.port, &body), at_cap);
+    let (st, _, body) = post(sv.port, &multipart(&[7u8; 101]), XYZ);
+    assert_eq!(st, 413);
+    assert_eq!(body, b"paste too large (max 100 bytes)\n");
+
+    let (st, _, body) = post(sv.port, &at_cap, "");
+    assert_eq!(st, 200, "a raw body of exactly max_paste_bytes");
+    assert_eq!(raw_of(sv.port, &body), at_cap);
+    let (st, _, _) = post(sv.port, &[7u8; 101], "");
+    assert_eq!(st, 413);
+
+    // The request itself may run 4096 bytes past the cap and no further.
+    let limit = 100 + scrip::http::ENVELOPE_ALLOWANCE;
+    let (st, _, body) = post(sv.port, &vec![7u8; limit + 1], "");
+    assert_eq!(st, 413);
+    assert_ne!(
+        body, b"paste too large (max 100 bytes)\n",
+        "the body limit answered"
+    );
+    let (st, _, _) = post(sv.port, &multipart(&vec![7u8; limit]), XYZ);
+    assert_eq!(st, 413);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn banned_and_rate_limited_form_uploads_beat_parse_and_size() {
+    let big = multipart(&[7u8; 200]);
+    let banned = serve(|c| c.max_paste_bytes = 100).await;
+    banned
+        .ctx
+        .bans
+        .replace(vec![("203.0.113.0/24".parse().unwrap(), None)]);
+    let xff = "X-Forwarded-For: 203.0.113.9\r\n";
+    let (st, _, _) = post(banned.port, &big, &format!("{XYZ}{xff}"));
+    assert_eq!(st, 403, "banned + oversized form must be 403, not 413");
+    let (st, _, _) = post(banned.port, b"junk", &format!("{XYZ}{xff}"));
+    assert_eq!(st, 403, "banned + broken form must be 403, not 400");
+
+    let limited = serve(|c| {
+        c.max_paste_bytes = 100;
+        c.rate_burst = 1.0;
+        c.rate_per_minute = 0.6;
+    })
+    .await;
+    let (st, _, _) = post(limited.port, &multipart(b"a"), XYZ);
+    assert_eq!(st, 200);
+    let (st, _, _) = post(limited.port, &big, XYZ);
+    assert_eq!(
+        st, 429,
+        "rate limited + oversized form must be 429, not 413"
+    );
+    let (st, _, _) = post(limited.port, b"junk", XYZ);
+    assert_eq!(st, 429, "rate limited + broken form must be 429, not 400");
+}
