@@ -61,6 +61,18 @@ test("over the highlight limits the rows drop CR and keep form-feed rows", async
   assert.deepEqual(page.copied, [body]);
 });
 
+test("a paste ending in a line feed then carriage returns keeps its last row", async () => {
+  const body = "a\nb\n\r";
+  for (const search of ["", "?lang=plain"]) {
+    const page = await openPaste({ body, search });
+    assert.equal(
+      page.elements.c.innerHTML,
+      '<span class="line">a</span><span class="line">b</span><span class="line">\n</span>',
+    );
+    assert.equal(page.elements.facts.textContent, "5 B · 3 lines");
+  }
+});
+
 test("a paste with escape sequences has no CR in the page after c", async () => {
   const body = `${E}[31mred\rline${E}[0m\r\n\f\r\nlast\r\n`;
   const page = await openPaste({ body });

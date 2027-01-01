@@ -410,7 +410,7 @@
   function wrapLines() {
     var openTags = [];
     var lines = c.innerHTML.split("\n");
-    if (lines.length > 1 && lines[lines.length - 1].replace(/<[^>]*>/g, "") === "") lines.pop();
+    if (lines.length > 1 && /\n$/.test(shown) && lines[lines.length - 1].replace(/<[^>]*>/g, "") === "") lines.pop();
     var out = lines.map(function (line) {
       var prefix = openTags.join("");
       var tokens = line.match(/<span[^>]*>|<\/span>/g) || [];
