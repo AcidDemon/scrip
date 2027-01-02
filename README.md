@@ -236,6 +236,14 @@ It has to have the shape that `tcp_delete_hint` asks of `base_url`. An
 instance whose `base_url` has another shape serves the script without an
 address, and then `SCRIP_URL` has to be set.
 
+`scrip rm` sends the token only to the server in use: the one in
+`SCRIP_URL`, or else the address the instance filled in. Anyone can put your
+slug behind a host of their own, so for a link to another server, `scrip rm`
+prints one line that names both servers and sends nothing. If you made the
+paste there, set `SCRIP_URL` to that server and run `scrip rm` again. For a
+server with two addresses, give the bare slug: it always goes to the server
+in use.
+
 The client and the server binary are both called `scrip`, and whichever comes
 first on the `PATH` runs. On the server host, install the client under
 another name or run the admin commands by their full path. A shell function

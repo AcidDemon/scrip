@@ -20,7 +20,7 @@ set -eu
 # A variable that comes in from the environment keeps its export flag, so a
 # key, a token or a link put in one would reach every program the script
 # starts.
-unset key made frag line bare \
+unset key made frag line bare at \
   token unsaved kept url slug out reply fields to s t e rest
 
 # The server writes its own address between these quotes when it serves
@@ -66,7 +66,8 @@ usage: scrip [-e] [-t TTL] [-b] [file]
        scrip get [link]
 
 scrip pastes the file, or standard input, and prints the link. It keeps
-the delete token, so that scrip rm can delete the paste later. scrip get
+the delete token, so that scrip rm can delete the paste later. scrip rm
+takes the slug, or a link on the server that scrip pastes to. scrip get
 prints the paste a link points to. Without a link, it reads one from
 standard input.
 
@@ -349,12 +350,39 @@ EOF
   unsaved=''
 }
 
+# parse_link LINK: set slug to the paste that LINK names, and at to the
+# server in LINK, or to nothing for a bare slug. LINK is a link to the
+# viewer or to /raw/, with or without a query or a fragment, or a bare slug.
+# No message quotes LINK, since it may hold the key.
+parse_link() {
+  case "$1" in *"$nl"*) die 'not a paste link or slug' ;; esac
+  bare="${1%%[?#]*}"
+  bare="${bare%/}"
+  slug="${bare##*/}"
+  case "$slug" in '' | *[!a-z0-9]*) die 'not a paste link or slug' ;; esac
+  [ "${#slug}" -le 26 ] || die 'not a paste link or slug'
+  at=''
+  case "$bare" in
+    *://*)
+      at="${bare%/*}"
+      at="${at%/raw}"
+      is_server "$at" || die 'not a paste link or slug'
+      ;;
+    */*) die 'not a paste link or slug' ;;
+  esac
+}
+
+# remove_paste LINK: delete the paste that LINK names, and drop its line.
+# The token goes to the server in use and nowhere else, since anyone can
+# put a slug of yours behind a host of theirs. So a link to another server
+# stops the run before the token file is read. A bare slug is on the server
+# in use.
 remove_paste() {
-  slug="${1%%[?#]*}"
-  slug="${slug%/}"
-  slug="${slug##*/}"
-  case "$slug" in '' | *[!a-z0-9]*) die "not a paste link or slug: $1" ;; esac
-  [ "${#slug}" -le 26 ] || die "not a paste link or slug: $1"
+  parse_link "$1"
+  at="${at%/}"
+  if [ -n "$at" ] && [ "$at" != "${server%/}" ]; then
+    die "the delete token goes only to ${server%/}, and this link is on $at. If you made the paste there, set SCRIP_URL=$at"
+  fi
   open_state
   token=''
   if [ -f "$tokens" ]; then
@@ -383,22 +411,13 @@ EOF
 # armour of age is decrypted with the key after # in the link. No message
 # quotes LINK, since it may hold the key.
 get_paste() {
-  case "$1" in *"$nl"*) die 'not a paste link or slug' ;; esac
-  bare="${1%%[?#]*}"
-  bare="${bare%/}"
-  slug="${bare##*/}"
-  case "$slug" in '' | *[!a-z0-9]*) die 'not a paste link or slug' ;; esac
-  [ "${#slug}" -le 26 ] || die 'not a paste link or slug'
-  case "$bare" in
-    *://*)
-      server="${bare%/*}"
-      server="${server%/raw}"
-      is_server "$server" || die 'not a paste link or slug'
-      need_curl
-      ;;
-    */*) die 'not a paste link or slug' ;;
-    *) pick_server ;;
-  esac
+  parse_link "$1"
+  if [ -n "$at" ]; then
+    server="$at"
+    need_curl
+  else
+    pick_server
+  fi
   # A fragment that starts like a key claims one. If it is not a whole key,
   # scrip stops before the request, so a burn paste stays on the server.
   key="${1#*#}"
