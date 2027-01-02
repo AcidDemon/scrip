@@ -10,6 +10,7 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::Permissions;
 use std::io::{Read, Write};
@@ -1473,6 +1474,182 @@ async fn no_command_line_carries_a_token() {
     }
 }
 
+/// Whether `word` is a shell variable name: a letter or underscore, then
+/// letters, digits and underscores.
+fn is_shell_name(word: &str) -> bool {
+    let mut chars = word.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `word` is a name of lower case letters, digits and underscores,
+/// starting with a letter.
+fn is_lower_name(word: &str) -> bool {
+    let mut chars = word.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Whether the text before a word on a line leaves it at the start of a
+/// command: only shell keywords and variable assignments since the last
+/// separator, with quoted text ignored.
+fn at_command_start(before: &str) -> bool {
+    let mut plain = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for c in before.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && q == '"' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+        } else {
+            plain.push(c);
+        }
+    }
+    let after = plain
+        .rsplit([';', '&', '|', '(', ')', '{', '}'])
+        .next()
+        .unwrap_or("");
+    after.split_whitespace().all(|word| {
+        matches!(
+            word,
+            "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "time"
+        ) || word
+            .split_once('=')
+            .is_some_and(|(name, _)| is_shell_name(name))
+    })
+}
+
+/// Calls `f` with the byte index of each whole-word match of `word` in `line`.
+fn for_each_word(line: &str, word: &str, mut f: impl FnMut(usize)) {
+    let bytes = line.as_bytes();
+    let boundary = |b: Option<&u8>| b.is_none_or(|&b| !(b.is_ascii_alphanumeric() || b == b'_'));
+    for (i, _) in line.match_indices(word) {
+        let before = i.checked_sub(1).and_then(|j| bytes.get(j));
+        let after = bytes.get(i + word.len());
+        if boundary(before) && boundary(after) {
+            f(i);
+        }
+    }
+}
+
+/// The names on the script's first `unset` line, across its `\` line break.
+fn script_unset_names() -> Vec<String> {
+    let mut lines = SCRIPT.lines();
+    let Some(first) = lines.find(|line| line.starts_with("unset ")) else {
+        return Vec::new();
+    };
+    let mut text = first["unset ".len()..].to_string();
+    while text.trim_end().ends_with('\\') {
+        text.truncate(text.trim_end().len() - 1);
+        match lines.next() {
+            Some(line) => text.push_str(line),
+            None => break,
+        }
+    }
+    text.split_whitespace().map(str::to_string).collect()
+}
+
+/// Every lowercase name the script gives a value: `name=` at the start of a
+/// word, the names of `read`, the variable of `for` and the variable of
+/// `getopts`, on lines that are not comments. Fails loudly if the `unset`
+/// line names nothing, does not name `token` and `slug`, or names a variable
+/// the scan missed.
+fn script_variable_names() -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for line in SCRIPT.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        for i in 0..bytes.len() {
+            let start = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b'!'
+                );
+            if !start || !bytes[i].is_ascii_lowercase() {
+                continue;
+            }
+            let mut end = i + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_lowercase()
+                    || bytes[end].is_ascii_digit()
+                    || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            if bytes.get(end) == Some(&b'=') {
+                names.insert(line[i..end].to_string());
+            }
+        }
+        for_each_word(line, "read", |i| {
+            if !at_command_start(&line[..i]) {
+                return;
+            }
+            let rest = &line[i + "read".len()..];
+            let end = ["||", "&&", ";", "<"]
+                .iter()
+                .filter_map(|sep| rest.find(sep))
+                .min()
+                .unwrap_or(rest.len());
+            for word in rest[..end].split_whitespace() {
+                if !word.starts_with('-') && is_lower_name(word) {
+                    names.insert(word.to_string());
+                }
+            }
+        });
+        for_each_word(line, "for", |i| {
+            if !at_command_start(&line[..i]) {
+                return;
+            }
+            let rest = line[i + "for".len()..].trim_start();
+            if let Some(name) = rest
+                .split(|c: char| c.is_whitespace() || c == ';')
+                .next()
+                .filter(|name| is_lower_name(name))
+            {
+                names.insert(name.to_string());
+            }
+        });
+        for_each_word(line, "getopts", |i| {
+            if !at_command_start(&line[..i]) {
+                return;
+            }
+            let rest = &line[i + "getopts".len()..];
+            let end = rest.find(';').unwrap_or(rest.len());
+            if let Some(name) = rest[..end]
+                .split_whitespace()
+                .last()
+                .filter(|name| is_lower_name(name))
+            {
+                names.insert(name.to_string());
+            }
+        });
+    }
+    let unset = script_unset_names();
+    assert!(!unset.is_empty(), "no names on the unset line");
+    for wanted in ["token", "slug"] {
+        assert!(
+            unset.iter().any(|name| name == wanted),
+            "the unset line does not name {wanted}: {unset:?}"
+        );
+    }
+    for name in &unset {
+        assert!(
+            names.contains(name),
+            "the unset line names {name}, which the scan missed: {names:?}"
+        );
+    }
+    names.into_iter().collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_program_gets_the_key_in_its_environment() {
     if skip_age("no_program_gets_the_key_in_its_environment") {
@@ -1512,11 +1689,11 @@ async fn no_program_gets_the_key_in_its_environment() {
     path.push(":");
     path.push(&user.path);
     user.path = path;
-    // The user's environment holds the names the script gives the key and
-    // the link.
+    // The user's environment holds every name the script gives a value.
+    let names = script_variable_names();
     let run = |args: &[&str], input: &[u8]| {
         let mut cmd = user.command(Path::new(SCRIPT_PATH), args);
-        for name in ["key", "made", "frag", "line", "bare"] {
+        for name in &names {
             cmd.env(name, "dummy");
         }
         let mut child = cmd.spawn().unwrap();
@@ -1607,13 +1784,11 @@ fn no_program_gets_a_token_or_a_link_in_its_environment() {
     path.push(":");
     path.push(&user.path);
     user.path = path;
-    // The user's environment holds every name the script unsets.
+    // The user's environment holds every name the script gives a value.
+    let names = script_variable_names();
     let run = |args: &[&str], input: &[u8]| {
         let mut cmd = user.command(Path::new(SCRIPT_PATH), args);
-        for name in [
-            "key", "made", "frag", "line", "bare", "at", "token", "unsaved", "kept", "url", "slug",
-            "out", "reply", "fields", "to", "s", "t", "e", "rest",
-        ] {
+        for name in &names {
             cmd.env(name, "dummy");
         }
         let mut child = cmd.spawn().unwrap();
