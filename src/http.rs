@@ -3,12 +3,13 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Query, State};
+use axum::handler::Handler;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
+use axum::{Form, Router};
 use ipnet::IpNet;
 
 use crate::config::LogPastes;
@@ -132,6 +133,14 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         // never submit forms.
         .route("/raw/{slug}", get(raw).post(raw))
         .route("/{slug}", get(view).delete(delete_paste))
+        // The form needs a route of its own. GET, HEAD and DELETE of /form
+        // still go where /{slug} sends them, with `form` as the slug.
+        .route(
+            "/form",
+            get(view_form_slug)
+                .delete(delete_form_slug)
+                .post(web_form.layer(DefaultBodyLimit::max(form_request_limit(&ctx.config)))),
+        )
         .layer(DefaultBodyLimit::max(max))
         .layer(middleware::from_fn(request_deadline))
         .layer(middleware::from_fn_with_state(ctx.clone(), conn_permit))
@@ -507,6 +516,7 @@ async fn landing(State(ctx): State<Arc<Ctx>>) -> Response {
         "client",
         crate::config::base_url_is_shell_safe(&c.base_url),
     );
+    let page = part(&page, "web-form", c.web_form);
     let page = part(&page, "plain-http", c.base_url.starts_with("http://"));
     html(
         StatusCode::OK,
@@ -859,12 +869,41 @@ struct CreateParams {
     lang: Option<String>,
 }
 
+/// A `ttl` value: none keeps the configured retention. The error is the
+/// line of the 400 for a value that `parse_ttl` refuses.
+fn ttl_option(value: Option<&str>) -> Result<Option<i64>, &'static str> {
+    value
+        .map(|v| parse_ttl(v).ok_or("bad ttl: use e.g. 90, 10m, 2h, 7d\n"))
+        .transpose()
+}
+
+/// A `burn` value: empty, `1` or `true` burn, none, `0` or `false` do not.
+/// The error is the line of the 400 for anything else.
+fn burn_option(value: Option<&str>) -> Result<bool, &'static str> {
+    match value {
+        None | Some("0") | Some("false") => Ok(false),
+        Some("") | Some("1") | Some("true") => Ok(true),
+        Some(_) => Err("bad burn value: use burn=1\n"),
+    }
+}
+
 /// The most a request body may hold: room for a multipart envelope around
 /// a file right at the cap. `create` holds the paste itself to
 /// max_paste_bytes.
 fn request_limit(config: &crate::config::Config) -> usize {
     usize::try_from(config.max_paste_bytes)
         .unwrap_or(usize::MAX)
+        .saturating_add(ENVELOPE_ALLOWANCE)
+}
+
+/// The most a body to `POST /form` may hold. URL encoding writes a byte of
+/// text as up to three (`%0A`), so three times max_paste_bytes, plus the
+/// allowance of `request_limit` for the rest of the form. `web_form` holds
+/// the text itself to max_paste_bytes.
+pub(crate) fn form_request_limit(config: &crate::config::Config) -> usize {
+    usize::try_from(config.max_paste_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(3)
         .saturating_add(ENVELOPE_ALLOWANCE)
 }
 
@@ -876,6 +915,27 @@ enum BodyRead {
     Busy,
     /// The body broke off, the client left, or hyper refused it.
     Failed(String),
+}
+
+impl BodyRead {
+    /// The answer to a request whose body `read_body` did not finish.
+    fn refusal(self, ctx: &Ctx) -> Response {
+        match self {
+            BodyRead::TooLarge => text(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Failed to buffer the request body: length limit exceeded".into(),
+            ),
+            // No strike toward an auto-ban: the server is full, not abused.
+            BodyRead::Busy => {
+                crate::intake::warn_budget_full(ctx);
+                text(StatusCode::SERVICE_UNAVAILABLE, "busy, try again\n".into())
+            }
+            BodyRead::Failed(e) => text(
+                StatusCode::BAD_REQUEST,
+                format!("Failed to buffer the request body: {e}"),
+            ),
+        }
+    }
 }
 
 /// Reads the body into one buffer, frame by frame. A declared length over
@@ -935,23 +995,7 @@ async fn create(
     let mut budget = ctx.inflight.guard();
     let mut body = match read_body(body, request_limit(&ctx.config), &mut budget).await {
         Ok(b) => b,
-        Err(BodyRead::TooLarge) => {
-            return text(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Failed to buffer the request body: length limit exceeded".into(),
-            )
-        }
-        // No strike toward an auto-ban: the server is full, not abused.
-        Err(BodyRead::Busy) => {
-            crate::intake::warn_budget_full(&ctx);
-            return text(StatusCode::SERVICE_UNAVAILABLE, "busy, try again\n".into());
-        }
-        Err(BodyRead::Failed(e)) => {
-            return text(
-                StatusCode::BAD_REQUEST,
-                format!("Failed to buffer the request body: {e}"),
-            )
-        }
+        Err(e) => return e.refusal(&ctx),
     };
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -982,27 +1026,13 @@ async fn create(
     if body.is_empty() {
         return text(StatusCode::BAD_REQUEST, "empty paste\n".into());
     }
-    let ttl_secs = match params.ttl.as_deref() {
-        None => None,
-        Some(v) => match parse_ttl(v) {
-            Some(t) => Some(t),
-            None => {
-                return text(
-                    StatusCode::BAD_REQUEST,
-                    "bad ttl: use e.g. 90, 10m, 2h, 7d\n".into(),
-                )
-            }
-        },
+    let ttl_secs = match ttl_option(params.ttl.as_deref()) {
+        Ok(t) => t,
+        Err(line) => return text(StatusCode::BAD_REQUEST, line.into()),
     };
-    let burn = match params.burn.as_deref() {
-        None | Some("0") | Some("false") => false,
-        Some("") | Some("1") | Some("true") => true,
-        Some(_) => {
-            return text(
-                StatusCode::BAD_REQUEST,
-                "bad burn value: use burn=1\n".into(),
-            )
-        }
+    let burn = match burn_option(params.burn.as_deref()) {
+        Ok(b) => b,
+        Err(line) => return text(StatusCode::BAD_REQUEST, line.into()),
     };
     // ?lang= is checked; a filename is only a hint, and one that names no
     // language is not an error. The answer never repeats what was sent.
@@ -1106,6 +1136,182 @@ async fn delete_paste(
         Ok(Ok(false)) => text(StatusCode::NOT_FOUND, "not found\n".into()),
         _ => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
     }
+}
+
+/// `GET` and `HEAD /form`: `view` with `form` as the slug, as before the
+/// form had a route.
+async fn view_form_slug(state: State<Arc<Ctx>>, gate: ReadGate) -> Response {
+    view(state, Path("form".into()), gate).await
+}
+
+/// `DELETE /form`: `delete_paste` with `form` as the slug.
+async fn delete_form_slug(
+    state: State<Arc<Ctx>>,
+    headers: HeaderMap,
+    gate: PolicyGate,
+) -> Response {
+    delete_paste(state, Path("form".into()), headers, gate).await
+}
+
+/// What `POST /form` reads from the form. Other fields are ignored, as
+/// unknown query keys are on `POST /`.
+#[derive(serde::Deserialize)]
+struct FormFields {
+    text: Option<String>,
+    ttl: Option<String>,
+    burn: Option<String>,
+}
+
+/// `POST /form`, where the form on the landing page posts. With `web_form`
+/// off it answers as a path the router does not know, before it looks at
+/// the request. With it on: the ban and rate gate of `POST /`, then
+/// `Origin`, then the body through `read_body`, then the size cap, and the
+/// text is stored like any other paste.
+async fn web_form(State(ctx): State<Arc<Ctx>>, req: axum::extract::Request) -> Response {
+    if !ctx.config.web_form {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // The gate is called here and is no extractor, so that it never runs
+    // with the form off.
+    let (mut parts, body) = req.into_parts();
+    if let Some(refusal) = run_gate(&mut parts, &ctx, &ctx.limiter).await {
+        return refusal;
+    }
+    // A form post carries no token, so this check is what keeps another
+    // site from posting the form in a visitor's browser.
+    if !origin_matches(&parts.headers, &ctx.config.base_url) {
+        return text(
+            StatusCode::FORBIDDEN,
+            format!("bad origin: post the form from {}/\n", ctx.config.base_url),
+        );
+    }
+    let Some(ip) = caller_ip(&parts, &ctx) else {
+        return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into());
+    };
+    // Held until `store_paste` returns, as in `create`.
+    let mut budget = ctx.inflight.guard();
+    let bytes = match read_body(body, form_request_limit(&ctx.config), &mut budget).await {
+        Ok(b) => b,
+        Err(e) => return e.refusal(&ctx),
+    };
+    // Form would read the body itself, so it gets the bytes read above.
+    // The parts carry the body limit of this route, and they are within it.
+    let req = axum::extract::Request::from_parts(parts, Body::from(bytes));
+    let fields = match Form::<FormFields>::from_request(req, &()).await {
+        Ok(Form(fields)) => fields,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let paste = crlf_to_lf(fields.text.unwrap_or_default());
+    let cap = ctx.config.max_paste_bytes;
+    if paste.len() as u64 > cap {
+        return text(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("paste too large (max {cap} bytes)\n"),
+        );
+    }
+    if paste.is_empty() {
+        return text(StatusCode::BAD_REQUEST, "empty paste\n".into());
+    }
+    let ttl_secs = match ttl_option(fields.ttl.as_deref()) {
+        Ok(t) => t,
+        Err(line) => return text(StatusCode::BAD_REQUEST, line.into()),
+    };
+    let burn = match burn_option(fields.burn.as_deref()) {
+        Ok(b) => b,
+        Err(line) => return text(StatusCode::BAD_REQUEST, line.into()),
+    };
+    let opts = PasteOpts {
+        ttl_secs,
+        burn,
+        ..Default::default()
+    };
+    let stored = store_paste(&ctx, ip, Arc::new(paste), opts).await;
+    drop(budget);
+    match stored {
+        // The paste has a delete token like any other, but a redirect has
+        // no place to hand it over.
+        StoreOutcome::Stored { slug, .. } => {
+            let url = format!("{}/{}", ctx.config.base_url, slug);
+            Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(header::LOCATION, url.as_str())
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(Body::from(format!("{url}\n")))
+                .unwrap_or_else(|_| {
+                    text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into())
+                })
+        }
+        StoreOutcome::QuotaFull => text(StatusCode::INSUFFICIENT_STORAGE, "storage full\n".into()),
+        StoreOutcome::SourceCapped => text(StatusCode::TOO_MANY_REQUESTS, SOURCE_CAPPED_MSG.into()),
+        StoreOutcome::Error => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
+    }
+}
+
+/// Whether the request has one `Origin` header and it names the origin of
+/// `base_url`: the same scheme, host and port. A browser writes an origin
+/// with nothing after the port, so one with a path does not match.
+fn origin_matches(headers: &HeaderMap, base_url: &str) -> bool {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let Some((origin, "")) = value.to_str().ok().and_then(url_origin) else {
+        return false;
+    };
+    url_origin(base_url).is_some_and(|(base, _)| base == origin)
+}
+
+/// The scheme, host and port of an `http` or `https` URL, and what follows
+/// them. Scheme and host come back in lower case, and a missing port as the
+/// default of the scheme. None for anything else, a URL with a user name
+/// included.
+fn url_origin(url: &str) -> Option<((String, String, u16), &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    // A bracketed IPv6 literal is full of colons; only a port can follow the ].
+    let (host, port) = if authority.starts_with('[') {
+        let (host, after) = authority.split_at(authority.find(']')? + 1);
+        match after {
+            "" => (host, None),
+            _ => (host, Some(after.strip_prefix(':')?)),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() || host.contains('@') {
+        return None;
+    }
+    let port = match port {
+        None => default_port,
+        // Digits only: u16's own parser also takes a leading `+`.
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p.parse().ok()?,
+        Some(_) => return None,
+    };
+    Some(((scheme, host.to_ascii_lowercase(), port), tail))
+}
+
+/// `text` with every CRLF turned into LF, in place. A CR on its own stays.
+fn crlf_to_lf(text: String) -> Vec<u8> {
+    let mut bytes = text.into_bytes();
+    let mut kept = 0;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            continue;
+        }
+        bytes[kept] = bytes[i];
+        kept += 1;
+    }
+    bytes.truncate(kept);
+    bytes
 }
 
 #[cfg(test)]
@@ -1598,5 +1804,137 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn crlf_becomes_lf_and_nothing_else_changes() {
+        let lf = |s: &str| String::from_utf8(crlf_to_lf(s.into())).unwrap();
+        assert_eq!(lf(""), "");
+        assert_eq!(lf("a\r\nb\r\n"), "a\nb\n");
+        assert_eq!(lf("\r\n\r\n"), "\n\n");
+        // a CR on its own stays, at the start, in the middle and at the end
+        assert_eq!(lf("\ra\rb\r"), "\ra\rb\r");
+        assert_eq!(lf("a\n\rb"), "a\n\rb");
+        // of CR CR LF only the last two are a line end
+        assert_eq!(lf("a\r\r\nb"), "a\r\nb");
+        assert_eq!(lf("héllo\r\n世界\r\n"), "héllo\n世界\n");
+    }
+
+    fn origin(values: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in values {
+            h.append(header::ORIGIN, v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn origin_has_to_name_the_origin_of_base_url() {
+        let base = "https://t.local";
+        for ok in [
+            "https://t.local",
+            "https://T.LOCAL",
+            "HTTPS://t.local",
+            "https://t.local:443",
+        ] {
+            assert!(origin_matches(&origin(&[ok]), base), "{ok}");
+        }
+        for bad in [
+            "null",
+            "",
+            "t.local",
+            "http://t.local",
+            "https://t.local:8443",
+            "https://t.local:80",
+            "https://t.local:",
+            "https://t.local:+443",
+            "https://t.local:0443x",
+            "https://t.local:99999",
+            "https://t.local/",
+            "https://t.local/form",
+            "https://t.local?x",
+            "https://t.local#x",
+            "https://t.local.",
+            "https://t.local.evil.example",
+            "https://evil.t.local",
+            "https://xt.local",
+            "https://t.loca",
+            "https://user@t.local",
+            "https://user:pw@t.local",
+            "ftp://t.local",
+        ] {
+            assert!(!origin_matches(&origin(&[bad]), base), "{bad:?}");
+        }
+        assert!(!origin_matches(&HeaderMap::new(), base), "no Origin");
+        assert!(
+            !origin_matches(&origin(&["https://t.local", "https://t.local"]), base),
+            "two Origin headers"
+        );
+        let mut raw = HeaderMap::new();
+        raw.insert(
+            header::ORIGIN,
+            header::HeaderValue::from_bytes(b"https://t.local\xff").unwrap(),
+        );
+        assert!(!origin_matches(&raw, base), "not visible ASCII");
+    }
+
+    #[test]
+    fn origin_of_a_base_url_with_port_path_or_ipv6_host() {
+        let with_port = "http://localhost:8080";
+        assert!(origin_matches(
+            &origin(&["http://localhost:8080"]),
+            with_port
+        ));
+        assert!(!origin_matches(&origin(&["http://localhost"]), with_port));
+        assert!(!origin_matches(
+            &origin(&["http://localhost:80"]),
+            with_port
+        ));
+        assert!(!origin_matches(
+            &origin(&["https://localhost:8080"]),
+            with_port
+        ));
+
+        let with_path = "https://paste.example/p";
+        assert!(origin_matches(
+            &origin(&["https://paste.example"]),
+            with_path
+        ));
+        assert!(!origin_matches(
+            &origin(&["https://paste.example/p"]),
+            with_path
+        ));
+
+        let v6 = "http://[::1]:8080";
+        assert!(origin_matches(&origin(&["http://[::1]:8080"]), v6));
+        assert!(!origin_matches(&origin(&["http://[::1]"]), v6));
+        assert!(!origin_matches(&origin(&["http://[::2]:8080"]), v6));
+        assert!(!origin_matches(&origin(&["http://[::1:8080"]), v6));
+        assert!(!origin_matches(&origin(&["http://[::1]x:8080"]), v6));
+        assert!(origin_matches(
+            &origin(&["http://[2001:DB8::1]"]),
+            "http://[2001:db8::1]"
+        ));
+
+        // a base_url that no browser origin can name matches nothing
+        assert!(!origin_matches(
+            &origin(&["https://t.local"]),
+            "https://u@t.local"
+        ));
+    }
+
+    #[test]
+    fn the_form_may_carry_three_times_the_cap_plus_the_allowance() {
+        let c = crate::config::Config {
+            max_paste_bytes: 100,
+            ..Default::default()
+        };
+        assert_eq!(form_request_limit(&c), 300 + ENVELOPE_ALLOWANCE);
+        assert_eq!(request_limit(&c), 100 + ENVELOPE_ALLOWANCE);
+        let huge = crate::config::Config {
+            max_paste_bytes: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(form_request_limit(&huge), usize::MAX);
     }
 }

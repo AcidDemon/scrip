@@ -663,6 +663,51 @@ async fn landing_page_leaves_the_contact_empty_when_unset() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_default_page_has_no_paste_form() {
+    let sv = serve(|_| {}).await;
+    assert!(!sv.ctx.config.web_form);
+    let (st, _, body) = get(sv.port, "/");
+    assert_eq!(st, 200);
+    let body = String::from_utf8(body).unwrap();
+    for trace in ["<form", "textarea", "/form", "web-form"] {
+        assert!(
+            !body.contains(trace),
+            "{trace:?} with web_form off: {body:?}"
+        );
+    }
+    assert_eq!(
+        unsubstituted(&body),
+        Vec::<String>::new(),
+        "unsubstituted placeholders"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_web_form_on_the_page_has_the_paste_form() {
+    let sv = serve(|c| c.web_form = true).await;
+    let (st, _, body) = get(sv.port, "/");
+    assert_eq!(st, 200);
+    let body = String::from_utf8(body).unwrap();
+    for part in [
+        r#"<form class="paste" method="post" action="/form">"#,
+        r#"<textarea name="text""#,
+        r#"<select name="ttl">"#,
+        r#"<option value="30d" selected>30 days</option>"#,
+        r#"<input type="checkbox" name="burn" value="1">"#,
+        r#"<button type="submit">paste</button>"#,
+        "no delete token",
+    ] {
+        assert!(body.contains(part), "{part:?}: {body:?}");
+    }
+    assert!(!body.contains("web-form"), "a marker was left: {body:?}");
+    assert_eq!(
+        unsubstituted(&body),
+        Vec::<String>::new(),
+        "unsubstituted placeholders"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rate_refusals_past_threshold_earn_an_immediate_ban() {
     let sv = serve(|c| {
         c.rate_burst = 1.0;
