@@ -1,24 +1,2 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>scrip</title>
-<link rel="stylesheet" href="/assets/view.css">
-</head>
-<body class="note">
-<pre><code>this paste self-destructs on first read
-
-the button below shows the paste and deletes it.
-from a terminal, the first request to this url
-does the same:
-
-  curl {base_url}/raw/{slug}
-
-anything that fetches that url consumes the paste,
-link previews and mail scanners included, so keep
-it out of chats and mail.
-</code></pre>
-<form method="post" action="/raw/{slug}"><button type="submit">read now (this destroys the paste)</button></form>
-</body>
-</html>
+<pre><code id="c" class="hljs">This paste can be read once. Opening it deletes it on the server.<button id="burnread" type="button" hidden>Show it once</button></code></pre>
+<noscript><form method="post" action="/raw/{slug}"><button type="submit">Show it once</button></form></noscript>

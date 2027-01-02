@@ -59,11 +59,16 @@
     drawsNothing: function (text) {
       return /^\f*$/.test(text);
     },
-    loadErrorText: function (status) {
+    // burn is true for the POST that reads a burn paste, where a 404 can
+    // also mean that somebody else read it first.
+    loadErrorText: function (status, burn) {
       if (typeof status === "string") status = Number(status);
       if (typeof status !== "number" || !Number.isInteger(status) ||
           status < 100 || status > 599) {
         return "could not reach the server. Check your connection, then reload.";
+      }
+      if (status === 404 && burn === true) {
+        return "paste not found. It may have expired or been deleted, or it was already read.";
       }
       var known = {
         403: "this address is blocked on this instance.",
@@ -230,7 +235,20 @@
   var runs = null;
   var colours = false;
 
-  document.getElementById("rawlink").href = "/raw/" + slug;
+  // A burn paste opens waiting: nothing is fetched until the reader clicks
+  // its button, whose POST is the paste's one read, and no key acts until
+  // the paste is shown. Its raw link stays hidden: before that read it
+  // would use the paste up, and after it the paste is gone. The bar is
+  // hidden too, here as well as in view.css, which may not be applied.
+  var burn = "burn" in document.body.dataset;
+  var waiting = burn;
+  var rawLink = document.getElementById("rawlink");
+  if (burn) {
+    rawLink.hidden = true;
+    bar.hidden = true;
+  } else {
+    rawLink.href = "/raw/" + slug;
+  }
 
   var linesBtn = document.getElementById("linestoggle");
   var linesOn = storageGet("scrip-lines") !== "off";
@@ -532,10 +550,18 @@
     deadline: "This upload reached the time limit for one paste and was cut off there."
   };
 
-  function showIncomplete(value) {
+  // X-Scrip-Burn: 1 comes with the read that deleted a burn paste.
+  var BURNED = "This paste was deleted on the server when you opened it. " +
+    "Copy or download it now. A reload shows nothing.";
+
+  // One notice above the paste, with a line for each that applies.
+  function showNotices(burned, incomplete) {
     var note = document.getElementById("incomplete");
-    if (!note || !Object.prototype.hasOwnProperty.call(INCOMPLETE, value)) return;
-    note.textContent = INCOMPLETE[value];
+    var lines = [];
+    if (burned) lines.push(BURNED);
+    if (Object.prototype.hasOwnProperty.call(INCOMPLETE, incomplete)) lines.push(INCOMPLETE[incomplete]);
+    if (!note || !lines.length) return;
+    note.textContent = lines.join("\n");
     note.hidden = false;
   }
 
@@ -606,11 +632,11 @@
   }
 
   document.addEventListener("keydown", function (e) {
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (waiting || e.ctrlKey || e.metaKey || e.altKey) return;
     var t = e.target.tagName;
     if (t === "INPUT" || t === "SELECT" || t === "TEXTAREA") return;
     if (e.key === "y") { doCopy(); }
-    else if (e.key === "r") { window.open("/raw/" + slug, "_blank", "noopener"); }
+    else if (e.key === "r" && !burn) { window.open("/raw/" + slug, "_blank", "noopener"); }
     else if (e.key === "d") { doDownload(); }
     else if (e.key === "w") { wrapBtn.click(); }
     else if (e.key === "l" && !linesBtn.hidden) { linesBtn.click(); }
@@ -619,20 +645,48 @@
     e.preventDefault();
   });
 
-  fetch("/raw/" + slug)
-    .then(function (r) {
-      if (!r.ok) throw new Error(r.status);
-      showIncomplete(r.headers.get("X-Scrip-Incomplete"));
-      expiry = lib.expiresIn(r.headers.get("X-Scrip-Expires"),
-        lib.serverNow(r.headers.get("Date"), Date.now()));
-      return r.text();
-    })
-    .then(function (t) {
-      raw = t;
-      readAnsi();
-      render();
-      wireAnchors();
-      if (c.querySelector(".line")) { selectLines(parseHash(), true); }
-    })
-    .catch(function (e) { c.textContent = lib.loadErrorText(Number(e && e.message)); });
+  // Fetches the paste and shows it: with GET as soon as the page of a
+  // normal paste loads, with POST when the button of a burn paste is clicked.
+  function load(method) {
+    var burned = false;
+    var incomplete = null;
+    fetch("/raw/" + slug, { method: method })
+      .then(function (r) {
+        if (!r.ok) throw new Error(r.status);
+        burned = r.headers.get("X-Scrip-Burn") === "1";
+        incomplete = r.headers.get("X-Scrip-Incomplete");
+        // A paste that this read deleted has no time left to show.
+        expiry = burned ? "" : lib.expiresIn(r.headers.get("X-Scrip-Expires"),
+          lib.serverNow(r.headers.get("Date"), Date.now()));
+        return r.text();
+      })
+      .then(function (t) {
+        raw = t;
+        // The bar and the keys of a burn paste wait for the paste, and so
+        // do the notices: a body that breaks off leaves nothing to copy.
+        waiting = false;
+        bar.hidden = false;
+        delete document.body.dataset.burn;
+        showNotices(burned, incomplete);
+        readAnsi();
+        render();
+        wireAnchors();
+        if (c.querySelector(".line")) { selectLines(parseHash(), true); }
+      })
+      .catch(function (e) { c.textContent = lib.loadErrorText(Number(e && e.message), burn); });
+  }
+
+  if (burn) {
+    var readBtn = document.getElementById("burnread");
+    var asked = false;
+    readBtn.hidden = false;
+    readBtn.addEventListener("click", function () {
+      if (asked) return;
+      asked = true;
+      c.textContent = "loading…"; // also takes the button off the page
+      load("POST");
+    });
+  } else {
+    load("GET");
+  }
 })();

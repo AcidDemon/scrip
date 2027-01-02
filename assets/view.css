@@ -1,4 +1,5 @@
-/* The color is for the burn and 404 pages, which load no theme. */
+/* The color is for the 404 page, which loads no theme, and for the noscript
+   form of a burn paste, which sits outside the themed code. */
 body { margin: 0; background: #0d1117; color: #c9d1d9; }
 pre { margin: 0; }
 code {
@@ -10,10 +11,23 @@ code {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-/* Burn page: the button sits right under its warning, not a viewport below. */
-.note code { min-height: 0; padding-bottom: 1rem; }
-.note form { padding: 0 1.25rem 2rem; }
-.note button { font: inherit; }
+/* A burn paste before its one read. The bar has nothing to act on yet, and
+   the noscript form sits right under the warning, not a viewport below.
+   view.js shows the button and drops data-burn once the paste is shown. */
+body[data-burn] #bar { display: none; }
+body[data-burn] #c { min-height: 0; padding-bottom: 1rem; }
+#burnread, noscript button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 1px solid;
+  border-radius: 3px;
+  padding: 0.35rem 0.75rem;
+  cursor: pointer;
+}
+#burnread { display: block; margin-top: 1rem; }
+#burnread[hidden] { display: none; }
+noscript form { padding: 0 1.25rem 2rem; }
 /* id beats the theme sheets' pre code.hljs padding, whatever their order */
 #c { padding: 1rem 1.25rem 4rem; }
 /* The hljs themes ship `pre code.hljs { overflow-x: auto }`, which turns this
@@ -106,10 +120,11 @@ body.light #copy.failed { color: #cf222e; border-color: #cf222e; }
 #c .line:hover::before { opacity: 0.8; }
 #c .line.hit { background: rgba(187, 128, 9, 0.16); box-shadow: inset 2px 0 0 #bb8009; }
 #c .line.hit::before { opacity: 0.95; color: #bb8009; }
-/* The notice above a paste that a timeout ended. It is a code.hljs element
-   so every theme colours it like the paste; the rest undoes the code rule
-   at the top of this file, whose display: block would also beat hidden.
-   Unselectable like the bar, so select-all copies only the paste. */
+/* The notice above a paste that a timeout ended or that its read deleted,
+   one line for each. It is a code.hljs element so every theme colours it
+   like the paste; the rest undoes the code rule at the top of this file,
+   whose display: block would also beat hidden. Unselectable like the bar,
+   so select-all copies only the paste. */
 #incomplete {
   min-height: 0;
   padding: 0.6rem 1.25rem;

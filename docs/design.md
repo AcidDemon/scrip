@@ -301,12 +301,14 @@ public interface.
 
 ```
 GET  /              landing page
-GET  /<slug>        viewer shell, text/html
+GET  /<slug>        viewer shell, text/html; for a burn paste a copy that
+                    waits for a click and fetches nothing
 GET  /raw/<slug>    text/plain; charset=utf-8, plus X-Scrip-Expires with the
                     expiry in Unix seconds, X-Scrip-Burn: 1 on the read that
                     deletes a burn paste, and X-Scrip-Incomplete: idle or
                     deadline when a timeout ended the TCP upload; HEAD sends
                     none of them
+POST /raw/<slug>    the same as GET; the button of a burn paste sends it
 POST /              body is the paste, or the file of a multipart/form-data
                     upload; returns the URL and X-Delete-Token. When Accept
                     names application/json, it returns status 200,
@@ -359,6 +361,18 @@ runs that finish together keep both lines. Tokens, links and replies reach
 other programs only through here-documents, and the delete is a curl config
 read from standard input (`-K -`). Every local user can read the arguments of
 a running program, and some shells run `printf` as a program of its own.
+
+A burn paste is deleted by its first read. GET and POST of `/raw/<slug>`
+both claim it in one SQL statement, so of two readers at the same moment one
+gets the paste with `X-Scrip-Burn: 1` and the other a 404. HEAD only says
+whether it exists. `GET /<slug>` of a burn paste reads nothing: it serves a
+second copy of the shell, built once, with `data-burn` on the body and, in
+place of `loading…`, the warning, a button that view.js shows and a
+`<noscript>` form that posts to `/raw/<slug>`. The slug, checked like every
+slug, is the only value written into that page per request. Opening the
+page, a link preview of it and any HEAD request consume nothing. Only a read
+of `/raw/<slug>` deletes the paste: the button's POST, or any GET or POST
+such as one from curl.
 
 This origin serves anonymous hostile content, so the viewer is built defensively:
 
@@ -418,6 +432,17 @@ writes to the clipboard. Plain text takes its colours from the theme and the
 highlighter and none from the paste, so everything copy puts on the clipboard
 is on the page to read, also when the write fails.
 
+On the page of a burn paste, view.js fetches nothing until the button is
+clicked, and the bar and the keyboard shortcuts stay off until the paste is
+shown. The raw link and `r` never work there: before the read they would use
+the paste up, and after it `/raw` has nothing left to give. The click sends
+`POST /raw/<slug>` with `fetch`, and the same code as for any paste shows
+the answer, ANSI colours included. When the response carries
+`X-Scrip-Burn: 1`, the notice above the paste says that it is gone from the
+server and that a reload shows nothing, and the status bar leaves out the
+expiry. On a 404 from that POST, the error text adds that the paste may have
+been read already.
+
 One constraint for the future: if this origin ever gains cookies or auth,
 pastes have to move to a separate origin first.
 
@@ -450,7 +475,7 @@ it.
 | API contract | the router on an ephemeral port: status codes, content types, CSP and nosniff on every response, the slug gate, 413 on oversize bodies |
 | client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token in the arguments of any program |
 | end-to-end | the release binary as a child process, driven over real sockets, including misbehaving clients, SIGTERM mid-connection, and every startup failure mode |
-| security | traversal and injection slugs, ban enforcement timing, rate limits per /32 and per /64, slowloris, and an assertion that paste bytes never reach a `text/html` body |
+| security | traversal and injection slugs, ban enforcement timing, rate limits per /32 and per /64, slowloris, an assertion that paste bytes never reach a `text/html` body, and that opening a burn paste's page never reads it |
 | fuzz | cargo-fuzz over the read loop, slug routing, the TOML loader, duration parsing, X-Forwarded-For, the PROXY protocol parser, and the multipart parser |
 | load | the release binary under 500 concurrent pastes and 1000 HTTP reads, asserting p99 and RSS |
 | soak | ten minutes of mixed load, asserting no fd or RSS growth and a clean SIGTERM |
