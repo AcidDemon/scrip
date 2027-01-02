@@ -18,7 +18,7 @@ What it does:
 - one static binary, one SQLite file, one config file
 
 There is no built-in TLS, account system, paste editing, URL shortening,
-metrics, web upload form, search, or server-side highlighting.
+metrics, search, or server-side highlighting.
 
 Encryption at rest is opt-in through
 `encrypt_at_rest`: XChaCha20-Poly1305 under a key derived from the paste's own
@@ -327,6 +327,9 @@ POST /              body is the paste, or the file of a multipart/form-data
                     Cache-Control: no-store and one line:
                     {"url":...,"raw_url":...,"delete_token":...,"expires_at":...}
                     with expires_at in Unix seconds; errors stay plain text
+POST /form          the paste form of the landing page, with web_form on: a
+                    303 to the new paste. With web_form off, a 404 like any
+                    path the router does not know
 DELETE /<slug>      X-Delete-Token authorizes; a wrong token is a 404
 GET  /assets/*      embedded static files, ban-checked but not rate-limited
 GET  /assets/scrip  the command line client, text/plain; charset=utf-8, with
@@ -359,6 +362,53 @@ charged, only the bytes that arrive, and the file part of a form is cut out of
 that buffer without a copy. Every other content type is stored as received, including
 `application/x-www-form-urlencoded`, because `curl --data-binary @file` sends
 that type too.
+
+`POST /form` takes the paste form that the landing page shows with
+`web_form` on. With it off, the landing page has no form, and the handler
+answers 404 before it looks at the request, with the same empty body as a
+path the router does not know. With it on, the checks run in this order: the
+ban list, the rate limit with its auto-ban strikes, the `Origin` header, the
+body, the size cap, and then the store with its per-source cap and quota.
+Bans and rate limits come first, as on `POST /`, so a refused client never
+gets as far as the body. The body goes through the same charged reader as on
+`POST /`, with a limit of 3 × `max_paste_bytes` + 4096, since a browser may
+send every byte of the text as `%XX`. `Config::validate` refuses a
+`max_inflight_bytes` below that limit while the form is on, so one form post
+at the size cap always fits the budget. The body is parsed as
+`application/x-www-form-urlencoded` with the fields `text`, `ttl` and
+`burn`, and other fields are ignored. Browsers send the line ends of a
+textarea as CRLF, so CRLF in `text` becomes LF, and `max_paste_bytes`
+applies to the result. `ttl` and `burn` take the values of the query string
+of `POST /`. A stored paste gets a `303 See Other` to its viewer URL. It has a
+delete token like every paste, but a redirect has no place to hand the token
+over, so such a paste goes when it expires or when the admin runs `scrip rm`.
+`GET`, `HEAD` and `DELETE /form` still reach the viewer and the delete
+handler with `form` as the slug, as before the route existed.
+
+The `Origin` check is what keeps other sites from using the form. A form post
+carries nothing that another site could not send as well, so without the check
+any page could have its visitors' browsers paste into the instance, each post
+from the visitor's address and charged to the visitor's rate limit and ban
+record. A browser puts `Origin` on every POST, and a page cannot change it.
+The check wants exactly one `Origin` header whose scheme, host and port are
+those of `base_url`. Scheme and host are compared in lower case, and a missing
+port counts as the default of the scheme. A missing header and `Origin: null`
+are refused with a 403 and a line that names the origin to post from. A client
+outside a browser can send any `Origin` it likes, but it could post to
+`POST /` just as well, so the check costs it nothing and gives it nothing.
+
+A browser posts a form with `Origin: null` when the page that holds the form
+has `Referrer-Policy: no-referrer`, the policy of every other response. So
+while `web_form` is on, the landing page's own response carries
+`Referrer-Policy: same-origin`, as a header and not as a `<meta>` tag, and the
+form post carries the real origin. The browser also sends
+`Referer: <base_url>/` with every request the page makes to scrip, the form
+post, the stylesheet and the script among them, and a proxy in front of scrip
+may log it. It sends nothing to other hosts. The landing page's address holds
+no key. The answer of `POST /form`, the paste pages, `/raw` and every other
+response keep `no-referrer`, and so do the 503 and 504 that the middleware
+sends for `GET /`. With `web_form` off, the landing page keeps `no-referrer`
+too.
 
 An upload names the language of its paste in one of three ways, and the first
 that gives a name wins: `?lang=`, the `X-Filename` header, then the filename of
@@ -492,7 +542,9 @@ This origin serves anonymous hostile content, so the viewer is built defensively
   response, since the viewer uses none of them
 - `Referrer-Policy: no-referrer` on every response: under `encrypt_at_rest` the
   URL path is the decryption key, and a default policy would hand it to every
-  host a paste links out to
+  host a paste links out to. The one exception is the landing page while
+  `web_form` is on, which sends `same-origin` so that the browser posts the
+  form with its real `Origin` (see the `POST /form` paragraph above)
 - `X-Content-Type-Options: nosniff` on every response, no exceptions
 - raw responses are always `text/plain; charset=utf-8`
 - the page sends paste text to the highlight worker as a string. It writes

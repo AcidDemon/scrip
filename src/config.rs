@@ -68,6 +68,9 @@ pub struct Config {
     /// Shown on the landing page for takedowns and abuse. Unset hides the
     /// contact line entirely rather than printing an empty link.
     pub contact_email: Option<String>,
+    /// The paste form on the landing page and its route, `POST /form`. Off,
+    /// the page has no form and the route answers like an unknown path.
+    pub web_form: bool,
 }
 
 impl Default for Config {
@@ -111,6 +114,7 @@ impl Default for Config {
             log_pastes: None,
             encrypt_at_rest: false,
             contact_email: None,
+            web_form: false,
         }
     }
 }
@@ -260,6 +264,14 @@ impl Config {
             return Err(format!(
                 "max_inflight_bytes must be at least max_paste_bytes + {} ({one_upload}), \
                  so that one upload at the size cap fits",
+                crate::http::ENVELOPE_ALLOWANCE
+            ));
+        }
+        let one_form_post = crate::http::form_request_limit(self) as u64;
+        if self.web_form && self.max_inflight_bytes < one_form_post {
+            return Err(format!(
+                "max_inflight_bytes must be at least 3 * max_paste_bytes + {} ({one_form_post}) \
+                 with web_form on, so that one form post at the size cap fits",
                 crate::http::ENVELOPE_ALLOWANCE
             ));
         }
@@ -456,6 +468,39 @@ mod tests {
         assert!(with(cap, cap + envelope).validate().is_ok());
         assert!(with(100, 100 + envelope - 1).validate().is_err());
         assert!(with(100, 100 + envelope).validate().is_ok());
+    }
+
+    #[test]
+    fn web_form_is_off_unless_set() {
+        assert!(!Config::default().web_form);
+        let c: Config = toml::from_str("db_path = \"x.db\"\n").unwrap();
+        assert!(!c.web_form);
+        let c: Config = toml::from_str("web_form = true\n").unwrap();
+        assert!(c.web_form);
+        assert!(c.validate().is_ok());
+        assert!(toml::from_str::<Config>("web_form = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn with_the_form_on_the_budget_must_hold_one_form_post_at_the_cap() {
+        let envelope = crate::http::ENVELOPE_ALLOWANCE as u64;
+        let cap = Config::default().max_paste_bytes;
+        let with = |web_form, max_paste_bytes: u64, max_inflight_bytes| Config {
+            web_form,
+            max_paste_bytes,
+            max_inflight_bytes,
+            ..Config::default()
+        };
+        let one_form_post = 3 * cap + envelope;
+        let err = with(true, cap, one_form_post - 1).validate().unwrap_err();
+        assert!(err.contains("max_inflight_bytes"), "{err}");
+        assert!(err.contains("with web_form on"), "{err}");
+        assert!(err.contains("one form post at the size cap"), "{err}");
+        assert!(with(true, cap, one_form_post).validate().is_ok());
+        // Off, one upload at the cap is still enough.
+        assert!(with(false, cap, cap + envelope).validate().is_ok());
+        assert!(with(true, 100, 300 + envelope - 1).validate().is_err());
+        assert!(with(true, 100, 300 + envelope).validate().is_ok());
     }
 
     #[test]

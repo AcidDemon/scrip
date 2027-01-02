@@ -44,7 +44,23 @@
   <div>
     <section id="paste">
       <h2><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M8 2v9M4.5 7.5 8 11l3.5-3.5M2.5 13.5h11"/></svg>paste</h2>
-      <p>Upload over TCP or HTTP. TCP accepts paste content until EOF and works with any client that can open a socket.</p>
+      <p>Upload over TCP or HTTP. TCP accepts paste content until EOF and works with any client that can open a socket.</p><!--web-form-->
+      <p class="note">in the browser:</p>
+      <form class="paste" method="post" action="/form">
+        <textarea name="text" rows="8" required spellcheck="false" autocomplete="off" aria-label="text to paste"></textarea>
+        <div class="row">
+          <label>expires after <select name="ttl">
+            <option value="10m">10 minutes</option>
+            <option value="1h">1 hour</option>
+            <option value="1d">1 day</option>
+            <option value="7d">7 days</option>
+            <option value="{retention_days}d" selected>{retention_days} days</option>
+          </select></label>
+          <label><input type="checkbox" name="burn" value="1"> burn after reading</label>
+          <button type="submit">paste</button>
+        </div>
+      </form>
+      <p class="note">You get no delete token for a paste from this form. It stays until it expires or the admin removes it.</p><!--/web-form-->
       <p class="note">with netcat:</p>
       <div class="cmd">
         <pre id="x1" data-cmd="journalctl -u nginx -n 200 | nc -N {host} {tcp_port}"><span class="f">journalctl</span> -u nginx -n 200 | <span class="k">nc</span> -N <span class="s">{host}</span> {tcp_port}</pre>

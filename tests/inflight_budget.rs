@@ -413,6 +413,55 @@ async fn http_upload_to_exactly_the_budget_is_stored_and_a_byte_more_is_busy() {
     drop(idle);
 }
 
+/// A post of the paste form with `len` bytes of body.
+fn form_head(len: usize) -> String {
+    format!(
+        "POST /form HTTP/1.0\r\nHost: t.local\r\nOrigin: https://t.local\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {len}\r\n\r\n"
+    )
+}
+
+/// `POST /form` reads its body through the same budget as `POST /`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_post_over_the_budget_is_busy_and_stores_nothing() {
+    let form_limit = 3 * CAP as usize + scrip::http::ENVELOPE_ALLOWANCE;
+    let sv = serve(|c| {
+        at_the_limit(c);
+        c.web_form = true;
+        // The least `validate` allows with the form on.
+        c.max_inflight_bytes = form_limit as u64;
+    })
+    .await;
+
+    let mut holder = connect(sv.port);
+    holder
+        .write_all(
+            format!("POST / HTTP/1.0\r\nHost: t.local\r\nContent-Length: {BUDGET}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    holder.write_all(&[b'a'; HELD]).unwrap();
+    wait_held(&sv.ctx, HELD).await;
+
+    // A text at the cap with every byte sent as %XX: within the route's
+    // limit, and more than the budget has left.
+    let form = format!("text={}", "%61".repeat(CAP as usize));
+    assert!(form.len() > form_limit - HELD && form.len() <= form_limit);
+    for _ in 0..3 {
+        let (st, body) = http_raw(sv.port, form_head(form.len()), form.clone().into_bytes()).await;
+        assert_eq!((st, body.as_str()), (503, "busy, try again\n"));
+    }
+    assert_eq!(rows(&sv.ctx), 0, "a busy form post stores nothing");
+    wait_held(&sv.ctx, HELD).await;
+
+    drop(holder);
+    wait_held(&sv.ctx, 0).await;
+    let (st, body) = http_raw(sv.port, form_head(form.len()), form.into_bytes()).await;
+    assert_eq!(st, 303, "{body:?}");
+    assert_eq!(rows(&sv.ctx), 1);
+    wait_held(&sv.ctx, 0).await;
+}
+
 const FORM: &str = "Content-Type: multipart/form-data; boundary=xyz\r\n";
 
 #[tokio::test(flavor = "multi_thread")]
