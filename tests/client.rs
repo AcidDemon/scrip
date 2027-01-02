@@ -2,7 +2,10 @@
 //! server on 127.0.0.1, with HOME and XDG_STATE_HOME in a temporary folder.
 //! A test that runs the script skips itself, with a line on stderr, when `sh`
 //! or `curl` is not on the PATH, and a test of encrypted pastes also when
-//! `age` or `age-keygen` is not. One that is there and fails fails the test.
+//! `age` or `age-keygen` is not. A test of ssh keys needs `ssh-keygen`, one
+//! that types a passphrase needs `script` of util-linux for a terminal, and
+//! one that runs without a terminal needs `setsid` of util-linux. One that is
+//! there and fails fails the test.
 #![cfg(unix)]
 
 mod support;
@@ -14,7 +17,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -94,6 +97,22 @@ TRuo3lLDIbOUjJfPJ9v2f28RkWci
 -----END AGE ENCRYPTED FILE-----
 ";
 
+/// The start of the second line of the armour of a passphrase paste: the
+/// base64 of "age-encryption.org/v1", a line break and "-> scrypt".
+const SCRYPT: &str = "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdC";
+
+/// The armour of a passphrase paste as far as the script reads it, the start
+/// of its second line. The rest of the header is made up, and no age would
+/// decrypt it.
+const PASSPHRASE_HEADER: &str = "\
+-----BEGIN AGE ENCRYPTED FILE-----
+YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdCBjMk55YVhBZ2RHVnpkQ0J6
+WVd4MElRIDE4CkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB
+QUFBQUEKLS0tIEFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB
+QUFBQUEK
+-----END AGE ENCRYPTED FILE-----
+";
+
 /// Why the script cannot run here, if it cannot. Only a program that is not
 /// there counts: a curl that is there but broken fails the tests.
 fn missing_tool() -> Option<String> {
@@ -140,6 +159,40 @@ fn skip_for(test: &str, why: Option<String>) -> bool {
     };
     let _ = writeln!(std::io::stderr(), "skipping {test}: {why}");
     true
+}
+
+/// Why a test of ssh keys cannot run here, if it cannot.
+fn missing_ssh_keygen() -> Option<String> {
+    missing_age().or_else(|| missing(&[("ssh-keygen", &["-?"])]))
+}
+
+/// Why a test that types a passphrase on a terminal cannot run here, if it
+/// cannot. The `script` of the BSDs and of busybox takes other options.
+fn missing_script() -> Option<String> {
+    missing_age().or_else(|| util_linux("script"))
+}
+
+/// Why a test that runs the script without a terminal cannot run here, if
+/// it cannot. The `setsid` of busybox has no -w.
+fn missing_setsid() -> Option<String> {
+    missing_age().or_else(|| util_linux("setsid"))
+}
+
+fn util_linux(tool: &str) -> Option<String> {
+    let started = Command::new(tool)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output();
+    match started {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Some(format!("no {tool} on the PATH"))
+        }
+        Err(e) => panic!("{tool} is on the PATH but does not start: {e}"),
+        Ok(o) if text(&o.stdout).contains("util-linux") => None,
+        Ok(_) => Some(format!(
+            "the {tool} on the PATH is not the one of util-linux"
+        )),
+    }
 }
 
 /// A test server that takes as many pastes a minute as a test sends.
@@ -242,9 +295,14 @@ impl User {
     /// `script` with sh, in a clean environment.
     fn command(&self, script: &Path, args: &[&str]) -> Command {
         let mut cmd = Command::new("sh");
-        cmd.arg(script)
-            .args(args)
-            .env_clear()
+        cmd.arg(script).args(args);
+        self.setup(&mut cmd);
+        cmd
+    }
+
+    /// Gives `cmd` the clean environment, folder and pipes of a run.
+    fn setup(&self, cmd: &mut Command) {
+        cmd.env_clear()
             .env("PATH", &self.path)
             .env("HOME", self.home())
             .current_dir(self.work())
@@ -257,7 +315,35 @@ impl User {
         if let Some(url) = &self.url {
             cmd.env("SCRIP_URL", url);
         }
-        cmd
+    }
+
+    /// Puts a shim first on the PATH for every program of TOOLS, which logs
+    /// its command line to the file it returns: what `ps` would show.
+    fn log_command_lines(&mut self) -> PathBuf {
+        let log = self.dir.path().join("argv.log");
+        let shims = self.dir.path().join("argv-shims");
+        std::fs::create_dir(&shims).unwrap();
+        for tool in TOOLS {
+            let Some(real) = which(tool, &self.path) else {
+                continue;
+            };
+            let shim = shims.join(tool);
+            std::fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"{tool} $*\" >>'{}'\nexec '{}' \"$@\"\n",
+                    log.display(),
+                    real.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim, Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut path = OsString::from(&shims);
+        path.push(":");
+        path.push(&self.path);
+        self.path = path;
+        log
     }
 
     /// Starts `script` with sh, in a clean environment, with `input` on its
@@ -1883,31 +1969,61 @@ async fn usage_and_refused_arguments() {
     let help = text(&o.stdout);
     assert!(
         help.starts_with(
-            "usage: scrip [-e] [-t TTL] [-b] [file]\n       scrip rm URL-or-slug\n       scrip get [link]\n"
+            "usage: scrip [-e | -p | -r RECIPIENT [-r RECIPIENT]...] [-t TTL] [-b] [file]\n       \
+             scrip rm URL-or-slug\n       scrip get [-i FILE]... [link]\n"
         ),
         "{help}"
     );
     for line in [
         "Set SCRIP_URL to the address of the scrip server.",
         "takes the slug, or a link on the server that scrip pastes to.",
-        "  -e      encrypt with age, and put the key in the link after #\n",
-        "Whoever has the whole link of an encrypted paste can read it.",
+        "  -e            encrypt with age, and put the key in the link after #\n",
+        "  -r RECIPIENT  encrypt with age to a public key, age1... or ssh-..., or\n",
+        "  -p            encrypt with age and a passphrase, which age asks for\n",
+        "  -i FILE       scrip get: decrypt with the private key in FILE.",
+        "Who can read an encrypted paste:\n  \
+         -e  anyone who has the whole link\n  \
+         -r  only whoever holds the private key of one of the recipients\n  \
+         -p  anyone who knows the passphrase\n",
     ] {
         assert!(help.contains(line), "{help}");
     }
+    let o = user.run(&["get", "-h"], b"");
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert_eq!(text(&o.stdout), help);
 
+    // -e, -r and -p exclude each other, and a wrong option of get is refused
+    // as well, before any request.
+    let fake = FakeServer::new(500, b"asked\n".to_vec());
+    user.url = Some(fake.url());
+    let key = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+    let file = user.file("f", b"x\n");
+    let link = format!("{}/abcd", fake.url());
     for args in [
         &["-x"][..],
         &["a", "b"],
         &["rm"],
         &["rm", "a", "b"],
         &["get", "a", "b"],
+        &["-e", "-p", &file],
+        &["-p", "-e", &file],
+        &["-e", "-r", key, &file],
+        &["-r", key, "-e", &file],
+        &["-r", key, "-p", &file],
+        &["-p", "-r", key, &file],
+        &["-r"],
+        &["get", "-x", &link],
+        &["get", "-i"],
+        &["get", "-i", &file, &link, "b"],
+        &["get", &link, "-i", &file],
     ] {
         let o = user.run(args, b"");
         assert_eq!(o.status.code(), Some(2), "{args:?}");
         assert!(o.stdout.is_empty(), "{args:?}");
         assert!(text(&o.stderr).contains("usage: scrip"), "{args:?}");
     }
+    assert_eq!(fake.hits(), 0);
+    user.url = Some(format!("http://127.0.0.1:{}", sv.port));
 
     let refused = |o: Output, msg: &str| {
         assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
@@ -1918,7 +2034,6 @@ async fn usage_and_refused_arguments() {
             "{err:?} lacks {msg:?}"
         );
     };
-    let file = user.file("f", b"x\n");
     for ttl in ["10x", "m", "1h30m", "-5m", "10 m"] {
         refused(user.run(&["-t", ttl, &file], b""), "-t takes");
     }
@@ -1927,6 +2042,49 @@ async fn usage_and_refused_arguments() {
         user.run(&[user.work().to_str().unwrap()], b""),
         "cannot read",
     );
+    // A file of -r or -i that cannot be read is refused before the request.
+    let work = user.work().to_str().unwrap().to_string();
+    user.url = Some(fake.url());
+    for (args, msg) in [
+        (
+            &["-r", "", &file][..],
+            "scrip: -r takes one key or one file name\n",
+        ),
+        (
+            &["-r", "age1\nage1", &file],
+            "scrip: -r takes one key or one file name\n",
+        ),
+        (
+            &["-r", "/nonexistent/keys", &file],
+            "scrip: cannot read /nonexistent/keys\n",
+        ),
+        (&["-r", key, "-r", "-p", &file], "scrip: cannot read -p\n"),
+        (
+            &["-r", &work, &file],
+            &format!("scrip: cannot read {work}\n"),
+        ),
+        (&["get", "-i", "", &link], "scrip: -i takes one file name\n"),
+        (
+            &["get", "-i", "a\nb", &link],
+            "scrip: -i takes one file name\n",
+        ),
+        (
+            &["get", "-i", "/nonexistent/key", &link],
+            "scrip: cannot read /nonexistent/key\n",
+        ),
+        (
+            &["get", "-i", &file, "-i", &work],
+            &format!("scrip: cannot read {work}\n"),
+        ),
+    ] {
+        let o = user.run(args, format!("{link}\n").as_bytes());
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
+        assert!(o.stdout.is_empty(), "{args:?}");
+        assert_eq!(text(&o.stderr), msg, "{args:?}");
+    }
+    assert_eq!(fake.hits(), 0);
+    assert!(!user.folder().exists());
+    user.url = Some(format!("http://127.0.0.1:{}", sv.port));
     refused(
         user.run(&["rm", "https://t.local/"], b""),
         "not a paste link or slug",
@@ -2133,7 +2291,8 @@ async fn a_key_that_does_not_fit_prints_nothing_and_one_line() {
     changed[i] = if changed[i] == b'Q' { b'P' } else { b'Q' };
     let changed = String::from_utf8(changed).unwrap();
     let pq = format!("AGE-SECRET-KEY-PQ-1{}", "Q".repeat(58));
-    let no_key = "scrip: this paste is encrypted, and the link holds no key";
+    let no_key = "scrip: this paste is encrypted, and the link holds no key. \
+                  If it was encrypted to your key, name your key file with -i";
     let damaged = "scrip: the key in this link is cut short or damaged";
     let cases = [
         (link.clone(), no_key),
@@ -2223,8 +2382,10 @@ fn a_link_with_a_key_prints_only_an_encrypted_paste() {
     }
     assert!(!user.folder().exists());
 
-    // A server that sends plaintext for a link with a key gets nothing
-    // printed, with the burn header or without it, and nothing is kept.
+    // A server that sends plaintext for a link with a key, or for -i, gets
+    // nothing printed, with the burn header or without it, and nothing is
+    // kept.
+    let key_file = user.file("key", b"any file\n");
     for headers in ["", "X-Scrip-Burn: 1\r\n"] {
         let fake = FakeServer::with_headers(200, headers, plain.clone());
         assert_eq!(
@@ -2232,7 +2393,13 @@ fn a_link_with_a_key_prints_only_an_encrypted_paste() {
             "scrip: this link holds a key, but the paste is not encrypted",
             "{headers:?}"
         );
-        assert_eq!(fake.hits(), 1, "{headers:?}");
+        let link = format!("{}/abcd1234", fake.url());
+        assert_eq!(
+            one_error(&user.run(&["get", "-i", &key_file, &link], b"")),
+            "scrip: -i names a key file, but the paste is not encrypted",
+            "{headers:?}"
+        );
+        assert_eq!(fake.hits(), 2, "{headers:?}");
     }
     assert_eq!(entries(&user.folder()), Vec::<String>::new());
 
@@ -2293,7 +2460,8 @@ async fn a_burn_paste_that_is_not_decrypted_is_kept() {
     assert_eq!(
         text(&o.stderr),
         format!(
-            "scrip: this paste is encrypted, and the link holds no key\n\
+            "scrip: this paste is encrypted, and the link holds no key. \
+             If it was encrypted to your key, name your key file with -i\n\
              scrip: the server no longer has this paste, so its armour is kept in {}\n",
             kept.join(format!("{slug}.2.age")).display()
         )
@@ -2362,10 +2530,17 @@ async fn without_age_plain_pastes_work_and_encrypted_ones_are_refused() {
     let fake = FakeServer::new(200, reply(&good));
     user.url = Some(fake.url());
     let file = user.file("f", b"secret\n");
-    for args in [&["-e"][..], &["-e", "-b", "-t", "1h", &file]] {
+    for args in [
+        &["-e"][..],
+        &["-e", "-b", "-t", "1h", &file],
+        &["-r", "age1qqqq", &file],
+        &["-r", &file],
+        &["-p"],
+        &["-p", "-b", &file],
+    ] {
         assert_eq!(
             one_error(&user.run(args, b"secret\n")),
-            "scrip: -e needs age, which is not on the PATH. It comes in the age package of apt, brew, pacman and nix."
+            format!("scrip: {} needs age, which is not on the PATH. It comes in the age package of apt, brew, pacman and nix.", args[0])
         );
     }
     if which("age", &full).is_some() {
@@ -2376,8 +2551,8 @@ async fn without_age_plain_pastes_work_and_encrypted_ones_are_refused() {
             "{err}"
         );
     }
-    assert_eq!(fake.hits(), 0, "-e asked a server");
-    assert!(slugs(&user).is_empty(), "-e saved a token");
+    assert_eq!(fake.hits(), 0, "-e, -r or -p asked a server");
+    assert!(slugs(&user).is_empty(), "-e, -r or -p saved a token");
 
     // An encrypted paste needs age, and a burn paste is kept.
     user.path = no_age;
@@ -2844,4 +3019,609 @@ fn get_reads_no_paste_over_64_mib() {
     );
     assert_eq!(fake.hits(), 1);
     assert_eq!(entries(&user.folder()), Vec::<String>::new());
+}
+
+/// A new key from age-keygen in the file `name` under `dir`, and its public
+/// key.
+fn age_key_file(dir: &Path, name: &str) -> (String, String) {
+    let file = dir.join(name);
+    let made = Command::new("age-keygen")
+        .arg("-o")
+        .arg(&file)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let o = Command::new("age-keygen")
+        .arg("-y")
+        .arg(&file)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let public = text(&o.stdout).trim_end().to_string();
+    assert!(public.starts_with("age1"), "{public:?}");
+    (file.to_str().unwrap().to_string(), public)
+}
+
+/// A new ssh key of type `kind`, without a passphrase, in the file `path`,
+/// and its public key, the line of `path.pub`.
+fn ssh_key(path: &Path, kind: &str) -> String {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let o = Command::new("ssh-keygen")
+        .args(["-q", "-t", kind, "-N", "", "-C", "scrip test key", "-f"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let public = std::fs::read_to_string(format!("{}.pub", path.display())).unwrap();
+    public.trim_end().to_string()
+}
+
+/// A passphrase for one test, made at run time.
+fn passphrase() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    format!("horse battery {nanos} staple")
+}
+
+/// A word for the shell, in single quotes.
+fn quoted(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// Runs the shell command `line` in a pseudo-terminal that `script` of
+/// util-linux opens, in the environment of a run of the script, and types
+/// `typed` there. Returns how it ended and what the terminal showed.
+fn terminal(user: &User, line: &str, typed: &str) -> (std::process::ExitStatus, String) {
+    let mut cmd = Command::new("script");
+    cmd.args(["-qec", line, "/dev/null"]);
+    user.setup(&mut cmd);
+    // script runs `line` with SHELL.
+    cmd.env("SHELL", which("sh", &user.path).unwrap());
+    let mut child = cmd.spawn().unwrap();
+    let _ = child.stdin.take().unwrap().write_all(typed.as_bytes());
+    let o = finish(child);
+    (o.status, text(&o.stdout))
+}
+
+/// Runs the script with `args` in a terminal and types `typed` there, as
+/// `terminal` does. Its standard input is that terminal, or a pipe that
+/// `input` comes through. Returns what the script printed on stdout and
+/// stderr, which go to files, and what the terminal showed.
+fn in_terminal(user: &User, args: &[&str], input: Option<&[u8]>, typed: &str) -> (Output, String) {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let n = RUNS.fetch_add(1, Ordering::SeqCst);
+    let file = |what: &str| user.dir.path().join(format!("tty-{n}.{what}"));
+    let mut line = format!("sh {}", quoted(SCRIPT_PATH));
+    for arg in args {
+        line = format!("{line} {}", quoted(arg));
+    }
+    if let Some(bytes) = input {
+        std::fs::write(file("in"), bytes).unwrap();
+        line = format!("cat {} | {line}", quoted(file("in").to_str().unwrap()));
+    }
+    let (out, err) = (file("out"), file("err"));
+    line = format!(
+        "{line} >{} 2>{}",
+        quoted(out.to_str().unwrap()),
+        quoted(err.to_str().unwrap())
+    );
+    let (status, shown) = terminal(user, &line, typed);
+    let o = Output {
+        status,
+        stdout: std::fs::read(&out).unwrap_or_default(),
+        stderr: std::fs::read(&err).unwrap_or_default(),
+    };
+    (o, shown)
+}
+
+/// Runs the script with `args` under `setsid -w` of util-linux, so without a
+/// terminal, with `input` on a pipe.
+fn without_terminal(user: &User, args: &[&str], input: &[u8]) -> Output {
+    let mut cmd = Command::new("setsid");
+    cmd.args(["-w", "sh", SCRIPT_PATH]).args(args);
+    user.setup(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let _ = child.stdin.take().unwrap().write_all(input);
+    finish(child)
+}
+
+/// Asserts that every line on stderr of `o` is a warning of age.
+fn only_warnings(o: &Output) {
+    let err = text(&o.stderr);
+    assert!(
+        err.lines().all(|l| l.starts_with("age: warning: ")),
+        "stderr {err:?}"
+    );
+}
+
+/// The link that -r or -p printed, which has no # part and has to be all the
+/// run printed on stdout. Whatever age said about the keys is on stderr, and
+/// it can only be warnings.
+fn printed_plain_link(o: &Output) -> String {
+    assert!(
+        o.status.success(),
+        "{:?}, stderr {:?}",
+        o.status,
+        text(&o.stderr)
+    );
+    only_warnings(o);
+    let out = text(&o.stdout);
+    let url = out
+        .strip_suffix('\n')
+        .unwrap_or_else(|| panic!("no newline after the link: {out:?}"));
+    assert!(!url.contains('\n') && !url.contains('#'), "{out:?}");
+    assert!(url.starts_with("https://t.local/"), "{url:?}");
+    url.to_string()
+}
+
+/// Asserts that `o`, a run of get, ended well and printed `plain`.
+fn read_back(o: &Output, plain: &[u8], what: &str) {
+    assert!(
+        o.status.success(),
+        "{what}: {:?}, stderr {:?}",
+        o.status,
+        text(&o.stderr)
+    );
+    only_warnings(o);
+    assert!(o.stdout == plain, "{what}: stdout {:?}", text(&o.stdout));
+}
+
+/// The error line of a run of get that failed on a burn paste, and the
+/// armour that it kept in kept/SLUG.age. The run printed nothing.
+fn kept_after(o: &Output, user: &User, slug: &str) -> (String, Vec<u8>) {
+    assert_eq!(o.status.code(), Some(1), "stderr {:?}", text(&o.stderr));
+    assert!(o.stdout.is_empty(), "stdout {:?}", text(&o.stdout));
+    let kept = user.folder().join(format!("kept/{slug}.age"));
+    let err = text(&o.stderr);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err:?}");
+    assert_eq!(
+        lines[1],
+        format!(
+            "scrip: the server no longer has this paste, so its armour is kept in {}",
+            kept.display()
+        )
+    );
+    assert_eq!(mode(&kept), 0o600);
+    (lines[0].to_string(), std::fs::read(&kept).unwrap())
+}
+
+/// Asserts that no command line in the shim log `log` holds any of
+/// `secrets`.
+fn no_secret_in(log: &Path, secrets: &[&str]) {
+    let argv = std::fs::read_to_string(log).unwrap();
+    for secret in secrets {
+        assert!(
+            !argv.contains(secret),
+            "{secret} on a command line:\n{argv}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r_encrypts_to_age_keys_and_get_reads_them_with_i() {
+    if skip_age("r_encrypts_to_age_keys_and_get_reads_them_with_i") {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    let log = user.log_command_lines();
+    let keys = user.dir.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let (one, one_pub) = age_key_file(&keys, "one");
+    let (two, two_pub) = age_key_file(&keys, "two");
+    let words = b"fn main() {}\nand no newline at the end".to_vec();
+    let bytes: Vec<u8> = (0..=255).collect();
+    let file = user.file("main.rs", &words);
+    let get = |key: &str, link: &str| user.run(&["get", "-i", key, link], b"");
+
+    // One key, with the paste in a file and on standard input. Nothing in
+    // the link is secret, so it has no # part.
+    let cases: [(&[&str], &[u8], &[u8]); 2] = [
+        (&["-r", &one_pub, &file], b"", &words),
+        (&["-r", &one_pub], &bytes, &bytes),
+    ];
+    for (args, input, plain) in cases {
+        let url = printed_plain_link(&user.run(args, input));
+        let (st, armour) = raw(sv.port, &slug_of(&url));
+        assert_eq!(st, 200, "{args:?}");
+        assert!(armour.starts_with(ARMOUR), "{args:?}: {}", text(&armour));
+        assert!(!holds(&armour, &plain[..12]), "{args:?}: plaintext");
+        assert_eq!(entries(&user.folder()), ["tokens"], "{args:?}");
+        read_back(&get(&one, &local(&url, sv.port)), plain, "the key of -r");
+        assert_eq!(entries(&user.folder()), ["tokens"], "{args:?}");
+    }
+
+    // Two keys, and each reads the paste, with the link as argument or on
+    // standard input.
+    let url = printed_plain_link(&user.run(&["-r", &one_pub, "-r", &two_pub, &file], b""));
+    let link = local(&url, sv.port);
+    for key in [&one, &two] {
+        read_back(&get(key, &link), &words, key);
+        let o = user.run(&["get", "-i", key], format!("{link}\n").as_bytes());
+        read_back(&o, &words, key);
+    }
+
+    // A key in the link and -i together: age gets all of them, and one that
+    // fits is enough.
+    let (_, other) = printed_link(&user.run(&["-e"], b"another paste\n"));
+    let o = get(&two, &format!("{link}#{other}"));
+    read_back(&o, &words, "a key in the link that does not fit");
+    let (url, key) = printed_link(&user.run(&["-e", &file], b""));
+    let o = get(&one, &format!("{}#{key}", local(&url, sv.port)));
+    read_back(&o, &words, "a key file that does not fit");
+
+    // A file of keys whose last line has no line break, with a key after
+    // it, and key files whose names start with -. age reads -i - from
+    // standard input, so scrip hands it ./- instead.
+    user.file("-keys", one_pub.as_bytes());
+    std::fs::copy(&one, user.work().join("-one")).unwrap();
+    std::fs::copy(&two, user.work().join("-")).unwrap();
+    let url = printed_plain_link(&user.run(&["-r", "-keys", "-r", &two_pub, &file], b""));
+    let link = local(&url, sv.port);
+    read_back(&get("-one", &link), &words, "a name that starts with -");
+    read_back(&get("-", &link), &words, "a file named -");
+
+    // -r /dev/stdin reads the keys that come on standard input, also after
+    // a file of -r, when the paste is in a file. A paste on standard input
+    // goes to age as the keys, and age refuses it.
+    let one_keys = user.file("one.keys", format!("{one_pub}\n").as_bytes());
+    let both = format!("{one_pub}\n{two_pub}\n");
+    let cases: [(&[&str], &str); 2] = [
+        (&["-r", "/dev/stdin", &file], &both),
+        (&["-r", &one_keys, "-r", "/dev/stdin", &file], &two_pub),
+    ];
+    for (args, input) in cases {
+        let url = printed_plain_link(&user.run(args, input.as_bytes()));
+        let link = local(&url, sv.port);
+        for key in [&one, &two] {
+            read_back(&get(key, &link), &words, &format!("{args:?} and {key}"));
+        }
+    }
+    let o = user.run(&["-r", "/dev/stdin"], &words);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
+    let err = text(&o.stderr);
+    assert!(
+        err.ends_with("scrip: age could not encrypt the paste, so nothing was pasted\n"),
+        "{err:?}"
+    );
+
+    // With standard input closed, -r /dev/stdin cannot read, and the run
+    // stops before the request.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "exec sh \"$0\" \"$@\" <&-", SCRIPT_PATH])
+        .args(["-r", "/dev/stdin", &file]);
+    user.setup(&mut cmd);
+    let o = finish(cmd.spawn().unwrap());
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
+    let err = text(&o.stderr);
+    assert!(err.ends_with("scrip: cannot read /dev/stdin\n"), "{err:?}");
+    assert_eq!(entries(&user.folder()), ["tokens"]);
+    assert_eq!(lines(&user).len(), 8, "a token for each paste");
+    no_secret_in(&log, &["AGE-SECRET-KEY-"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r_encrypts_to_ssh_keys_and_get_tries_the_two_in_home() {
+    if skip_for(
+        "r_encrypts_to_ssh_keys_and_get_tries_the_two_in_home",
+        missing_ssh_keygen(),
+    ) {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    let log = user.log_command_lines();
+    let ssh = user.home().join(".ssh");
+    let ed = ssh.join("id_ed25519");
+    let ed_pub = ssh_key(&ed, "ed25519");
+    // A key of a type that age cannot use, as a saved copy of
+    // github.com/<user>.keys can hold, and a comment.
+    let ec_pub = ssh_key(&user.dir.path().join("ec"), "ecdsa");
+    let keys = user.file(
+        "someone.keys",
+        format!("# github.com/someone.keys\n{ec_pub}\n{ed_pub}\n").as_bytes(),
+    );
+    let plain = b"for the holder of the ssh key\n";
+
+    for r in [&ed_pub, &keys] {
+        let o = user.run(&["-r", r], plain);
+        let url = printed_plain_link(&o);
+        // age names the key that it skips.
+        let err = text(&o.stderr);
+        assert_eq!(err.contains("ecdsa-sha2-nistp256"), r == &keys, "{err:?}");
+        let link = local(&url, sv.port);
+        let o = user.run(&["get", "-i", ed.to_str().unwrap(), &link], b"");
+        read_back(&o, plain, "-i");
+        // Without -i, get takes ~/.ssh/id_ed25519 by itself.
+        read_back(&user.run(&["get", &link], b""), plain, "~/.ssh/id_ed25519");
+        assert_eq!(entries(&user.folder()), ["tokens"]);
+    }
+
+    // Armour that was tampered with behind its header. age 1.4 warns about
+    // the ssh key before it fails, and the error line is the one that
+    // counts.
+    let url = printed_plain_link(&user.run(&["-r", &ed_pub], &[b'x'; 8000]));
+    let armour = text(&raw(sv.port, &slug_of(&url)).1);
+    let mut rows: Vec<String> = armour.lines().map(String::from).collect();
+    let mid = rows.len() / 2;
+    let swap = if rows[mid].starts_with('A') { "B" } else { "A" };
+    rows[mid].replace_range(0..1, swap);
+    let url = printed_url(&user.run(&[], (rows.join("\n") + "\n").as_bytes()));
+    let err = one_error(&user.run(&["get", &local(&url, sv.port)], b""));
+    assert!(
+        err.starts_with("scrip: cannot decrypt the paste: age: error: "),
+        "{err:?}"
+    );
+
+    // ~/.ssh/id_rsa too, next to id_ed25519 and alone.
+    let rsa_pub = ssh_key(&ssh.join("id_rsa"), "rsa");
+    let url = printed_plain_link(&user.run(&["-r", &rsa_pub], plain));
+    let link = local(&url, sv.port);
+    read_back(&user.run(&["get", &link], b""), plain, "both keys");
+    std::fs::remove_file(&ed).unwrap();
+    read_back(
+        &user.run(&["get", &link], b""),
+        plain,
+        "~/.ssh/id_rsa alone",
+    );
+    assert_eq!(entries(&user.folder()), ["tokens"]);
+    no_secret_in(&log, &["PRIVATE KEY", "AGE-SECRET-KEY-"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn p_and_get_ask_for_the_passphrase_on_the_terminal() {
+    if skip_for(
+        "p_and_get_ask_for_the_passphrase_on_the_terminal",
+        missing_script(),
+    ) {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    let log = user.log_command_lines();
+    let pass = passphrase();
+    let twice = format!("{pass}\n{pass}\n");
+    let once = format!("{pass}\n");
+    let words = b"agreed on the phone\n".to_vec();
+    let file = user.file("notes", &words);
+
+    // With the paste in a file, and on standard input through a pipe. age
+    // asks on the terminal, twice, and the link has no # part.
+    let cases: [(&[&str], Option<&[u8]>); 2] = [(&["-p", &file], None), (&["-p"], Some(&words))];
+    for (args, input) in cases {
+        let (o, shown) = in_terminal(&user, args, input, &twice);
+        let url = printed_plain_link(&o);
+        assert!(shown.contains("Enter passphrase"), "{args:?}: {shown:?}");
+        let (st, armour) = raw(sv.port, &slug_of(&url));
+        assert_eq!(st, 200, "{args:?}");
+        let armour = text(&armour);
+        assert!(armour.starts_with(text(ARMOUR).as_str()), "{armour}");
+        assert!(
+            armour.lines().nth(1).unwrap().starts_with(SCRYPT),
+            "{armour}"
+        );
+        assert_eq!(entries(&user.folder()), ["tokens"], "{args:?}");
+
+        // get asks once, with the link as argument or on standard input.
+        let link = local(&url, sv.port);
+        let (o, shown) = in_terminal(&user, &["get", &link], None, &once);
+        read_back(&o, &words, "get with the link as argument");
+        assert!(shown.contains("Enter passphrase"), "{shown:?}");
+        let input = format!("{link}\n");
+        let (o, _) = in_terminal(&user, &["get"], Some(input.as_bytes()), &once);
+        read_back(&o, &words, "get with the link on standard input");
+        assert_eq!(entries(&user.folder()), ["tokens"], "{args:?}");
+    }
+    no_secret_in(&log, &[&pass, "AGE-SECRET-KEY-"]);
+}
+
+#[test]
+fn p_and_a_passphrase_paste_need_a_terminal() {
+    if skip_for("p_and_a_passphrase_paste_need_a_terminal", missing_setsid()) {
+        return;
+    }
+    let mut user = User::new(0);
+    let log = user.log_command_lines();
+    let good = [
+        "https://t.local/abcd1234".to_string(),
+        "https://t.local/raw/abcd1234".to_string(),
+        TOKEN.to_string(),
+        far().to_string(),
+    ];
+    let fake = FakeServer::new(200, reply(&good));
+    user.url = Some(fake.url());
+    let file = user.file("notes", b"secret\n");
+    let no_tty = "scrip: age asks for the passphrase on the terminal, and there is none";
+
+    // -p stops before age and before the request, with the paste in a file
+    // or on standard input, which is a pipe here.
+    let cases: [&[&str]; 3] = [&["-p", &file], &["-p"], &["-b", "-t", "1h", "-p"]];
+    for args in cases {
+        let o = without_terminal(&user, args, b"secret\n");
+        assert_eq!(one_error(&o), no_tty, "{args:?}");
+    }
+    assert_eq!(fake.hits(), 0, "-p asked the server");
+    assert!(!user.folder().exists());
+
+    // get knows a passphrase paste only once it has it, so a burn paste is
+    // kept.
+    let body = PASSPHRASE_HEADER.as_bytes().to_vec();
+    let burn = FakeServer::with_headers(200, "X-Scrip-Burn: 1\r\n", body.clone());
+    let o = without_terminal(&user, &["get", &format!("{}/abcd1234", burn.url())], b"");
+    let (err, armour) = kept_after(&o, &user, "abcd1234");
+    assert_eq!(err, no_tty);
+    assert_eq!(armour, body);
+    // Without the burn header nothing is kept, here with the link on
+    // standard input.
+    let plain = FakeServer::with_headers(200, "", body);
+    let link = format!("{}/abcd1234\n", plain.url());
+    assert_eq!(
+        one_error(&without_terminal(&user, &["get"], link.as_bytes())),
+        no_tty
+    );
+    assert_eq!((burn.hits(), plain.hits()), (1, 1));
+    assert_eq!(entries(&user.folder()), ["kept"]);
+    no_secret_in(&log, &["AGE-SECRET-KEY-"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_passphrase_prints_nothing_and_a_burn_paste_is_kept() {
+    if skip_for(
+        "a_wrong_passphrase_prints_nothing_and_a_burn_paste_is_kept",
+        missing_script(),
+    ) {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    let log = user.log_command_lines();
+    let pass = passphrase();
+    let wrong = format!("not {pass}");
+    let typed_wrong = format!("{wrong}\n");
+    let twice = format!("{pass}\n{pass}\n");
+    let cannot = "scrip: cannot decrypt the paste: age: error: incorrect passphrase";
+
+    let (o, _) = in_terminal(&user, &["-p"], Some(b"not for everyone\n"), &twice);
+    let link = local(&printed_plain_link(&o), sv.port);
+    let (o, _) = in_terminal(&user, &["get", &link], None, &typed_wrong);
+    assert_eq!(one_error(&o), cannot);
+    assert_eq!(entries(&user.folder()), ["tokens"]);
+
+    // A burn paste is gone from the server, so its armour is kept, and age
+    // reads it with the right passphrase.
+    let (o, _) = in_terminal(&user, &["-p", "-b"], Some(b"only once\n"), &twice);
+    let url = printed_plain_link(&o);
+    let slug = slug_of(&url);
+    let (o, _) = in_terminal(&user, &["get", &local(&url, sv.port)], None, &typed_wrong);
+    let (err, _) = kept_after(&o, &user, &slug);
+    assert_eq!(err, cannot);
+    assert_eq!(raw(sv.port, &slug).0, 404, "the server still has it");
+    let kept = user.folder().join(format!("kept/{slug}.age"));
+    let plain = user.dir.path().join("plain");
+    let line = format!(
+        "age -d -o {} {}",
+        quoted(plain.to_str().unwrap()),
+        quoted(kept.to_str().unwrap())
+    );
+    let (status, _) = terminal(&user, &line, &format!("{pass}\n"));
+    assert!(status.success(), "{status:?}");
+    assert_eq!(std::fs::read(&plain).unwrap(), b"only once\n");
+
+    // The same without a terminal, where age cannot ask.
+    if !skip_for(
+        "a_wrong_passphrase_prints_nothing_and_a_burn_paste_is_kept, without a terminal",
+        missing_setsid(),
+    ) {
+        let (o, _) = in_terminal(&user, &["-p", "-b"], Some(b"once more\n"), &twice);
+        let url = printed_plain_link(&o);
+        let slug = slug_of(&url);
+        let o = without_terminal(&user, &["get", &local(&url, sv.port)], b"");
+        let (err, _) = kept_after(&o, &user, &slug);
+        assert_eq!(
+            err,
+            "scrip: age asks for the passphrase on the terminal, and there is none"
+        );
+        let kept = user.folder().join(format!("kept/{slug}.age"));
+        let line = format!(
+            "age -d -o {} {}",
+            quoted(plain.to_str().unwrap()),
+            quoted(kept.to_str().unwrap())
+        );
+        std::fs::remove_file(&plain).unwrap();
+        let (status, _) = terminal(&user, &line, &format!("{pass}\n"));
+        assert!(status.success(), "{status:?}");
+        assert_eq!(std::fs::read(&plain).unwrap(), b"once more\n");
+    }
+    assert_eq!(entries(&user.folder()), ["kept", "tokens"]);
+    no_secret_in(&log, &[&pass, &wrong, "AGE-SECRET-KEY-"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_file_that_does_not_fit_prints_nothing_and_a_burn_paste_is_kept() {
+    if skip_age("a_key_file_that_does_not_fit_prints_nothing_and_a_burn_paste_is_kept") {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    let log = user.log_command_lines();
+    let keys = user.dir.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let (one, one_pub) = age_key_file(&keys, "one");
+    let (two, _) = age_key_file(&keys, "two");
+    let misfit =
+        "scrip: cannot decrypt the paste: age: error: no identity matched any of the recipients";
+    let no_key = "scrip: this paste is encrypted, and the link holds no key. \
+                  If it was encrypted to your key, name your key file with -i";
+
+    let url = printed_plain_link(&user.run(&["-r", &one_pub], b"for one\n"));
+    let link = local(&url, sv.port);
+    assert_eq!(
+        one_error(&user.run(&["get", "-i", &two, &link], b"")),
+        misfit
+    );
+    // Without -i and with no key in ~/.ssh, the error names -i.
+    assert_eq!(one_error(&user.run(&["get", &link], b"")), no_key);
+    // A key in ~/.ssh that does not fit is named. age takes a file of its
+    // own keys under any name.
+    let ssh = user.home().join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    std::fs::copy(&two, ssh.join("id_ed25519")).unwrap();
+    assert_eq!(
+        one_error(&user.run(&["get", &link], b"")),
+        format!(
+            "{misfit}. scrip tried {}, as the link holds no key. Name another key file with -i",
+            ssh.join("id_ed25519").display()
+        )
+    );
+    // With -i, or with a key in the link, get tries no key of its own.
+    assert_eq!(
+        one_error(&user.run(&["get", "-i", &two, &link], b"")),
+        misfit
+    );
+    let (_, other) = printed_link(&user.run(&["-e"], b"another paste\n"));
+    let err = one_error(&user.run(&["get", &format!("{link}#{other}")], b""));
+    assert!(
+        err.starts_with(misfit) && !err.contains("scrip tried"),
+        "{err:?}"
+    );
+    std::fs::remove_file(ssh.join("id_ed25519")).unwrap();
+    // Without HOME, get tries no key of its own.
+    let mut cmd = user.command(Path::new(SCRIPT_PATH), &["get", &link]);
+    cmd.env_remove("HOME");
+    assert_eq!(one_error(&finish(cmd.spawn().unwrap())), no_key);
+    assert_eq!(entries(&user.folder()), ["tokens"]);
+
+    // A burn paste is gone from the server, so its armour is kept, and age
+    // reads it with the right key.
+    let cases: [(&[&str], &str); 2] = [(&["-i", &two], misfit), (&[], no_key)];
+    for (args, want) in cases {
+        let url = printed_plain_link(&user.run(&["-r", &one_pub, "-b"], b"only once\n"));
+        let slug = slug_of(&url);
+        let link = local(&url, sv.port);
+        let mut get = vec!["get"];
+        get.extend_from_slice(args);
+        get.push(&link);
+        let (err, armour) = kept_after(&user.run(&get, b""), &user, &slug);
+        assert_eq!(err, want);
+        assert_eq!(raw(sv.port, &slug).0, 404, "the server still has it");
+        let kept = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(kept.path(), armour).unwrap();
+        let o = Command::new("age")
+            .args(["-d", "-i", &one])
+            .arg(kept.path())
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(o.stdout, b"only once\n");
+    }
+    assert_eq!(entries(&user.folder()), ["kept", "tokens"]);
+    no_secret_in(&log, &["AGE-SECRET-KEY-"]);
 }

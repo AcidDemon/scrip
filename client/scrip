@@ -3,10 +3,11 @@
 # of each paste so that `scrip rm` can delete it later. Needs curl, and age
 # for encrypted pastes.
 #
-#   scrip [-e] [-t TTL] [-b] [file]   paste the file, or standard input
+#   scrip [-e | -p | -r RECIPIENT [-r RECIPIENT]...] [-t TTL] [-b] [file]
+#                                     paste the file, or standard input
 #   scrip rm URL-or-slug              delete a paste made with this script
-#   scrip get [link]                  print a paste, decrypted with the key
-#                                     in the link
+#   scrip get [-i FILE]... [link]     print a paste, decrypted with the key
+#                                     in the link, a key file or a passphrase
 #
 # SCRIP_URL overrides the server. The tokens are kept one line per paste
 # (slug, token, expiry in Unix seconds) in
@@ -53,6 +54,10 @@ reply_re='{"url":"\('"$link"'/\('"$name"'\)\)","raw_url":"'"$link"'/raw/'"$name"
 
 # The first line of a file in the ASCII armour of age.
 armour='-----BEGIN AGE ENCRYPTED FILE-----'
+# The start of the second line of a passphrase paste: the base64 of
+# "age-encryption.org/v1", a line break and "-> scrypt". The header may hold
+# a passphrase only as its first and only recipient.
+scrypt='YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdC'
 
 usage() {
   if [ -n "$default_url" ]; then
@@ -61,9 +66,9 @@ usage() {
     where='Set SCRIP_URL to the address of the scrip server.'
   fi
   cat <<EOF
-usage: scrip [-e] [-t TTL] [-b] [file]
+usage: scrip [-e | -p | -r RECIPIENT [-r RECIPIENT]...] [-t TTL] [-b] [file]
        scrip rm URL-or-slug
-       scrip get [link]
+       scrip get [-i FILE]... [link]
 
 scrip pastes the file, or standard input, and prints the link. It keeps
 the delete token, so that scrip rm can delete the paste later. scrip rm
@@ -71,13 +76,24 @@ takes the slug, or a link on the server that scrip pastes to. scrip get
 prints the paste a link points to. Without a link, it reads one from
 standard input.
 
-  -e      encrypt with age, and put the key in the link after #
-  -t TTL  expire sooner: 90 (seconds), 10m, 2h or 7d
-  -b      burn: delete the paste when it is first read
-  -h      show this help
+  -e            encrypt with age, and put the key in the link after #
+  -r RECIPIENT  encrypt with age to a public key, age1... or ssh-..., or
+                to each key in a file, one per line
+  -p            encrypt with age and a passphrase, which age asks for
+  -t TTL        expire sooner: 90 (seconds), 10m, 2h or 7d
+  -b            burn: delete the paste when it is first read
+  -h            show this help
+  -i FILE       scrip get: decrypt with the private key in FILE. Without -i
+                and without a key in the link, age asks for the passphrase
+                of a passphrase paste, and scrip get tries ~/.ssh/id_ed25519
+                and ~/.ssh/id_rsa for any other.
 
-Whoever has the whole link of an encrypted paste can read it. The server
-cannot.
+Who can read an encrypted paste:
+  -e  anyone who has the whole link
+  -r  only whoever holds the private key of one of the recipients
+  -p  anyone who knows the passphrase
+The server cannot read any of them. age asks for a passphrase on the
+terminal, so -p and a passphrase paste need one.
 
 $where
 Tokens are kept in \$XDG_STATE_HOME/scrip/tokens, by default in
@@ -129,6 +145,18 @@ need_curl() {
 need_age() {
   command -v "$1" >/dev/null 2>&1 ||
     die "$2 needs $1, which is not on the PATH. It comes in the age package of apt, brew, pacman and nix."
+}
+
+# need_tty: stop unless /dev/tty opens. age asks for a passphrase there and
+# takes it from nowhere else, and scrip never sees it.
+need_tty() {
+  (: <>/dev/tty) 2>/dev/null ||
+    die 'age asks for the passphrase on the terminal, and there is none'
+}
+
+# need_file NAME: stop unless NAME is a file that can be read.
+need_file() {
+  if [ ! -r "$1" ] || [ -d "$1" ]; then die "cannot read $1"; fi
 }
 
 pick_server() {
@@ -193,12 +221,32 @@ is_key() {
   [ "${#1}" -eq 58 ]
 }
 
-# encrypt [FILE]: encrypt the file, or standard input, with age to a new key
-# in armour, and set data to the armour and frag to #KEY. The key stays in
-# this shell and goes to age-keygen on standard input. Only its public half
-# is written to a file.
+# encrypt [FILE]: encrypt the file, or standard input, with age in armour,
+# as -e, -r or -p asks, and set data to the armour. What age says about the
+# keys goes to stderr as it is.
 encrypt() {
   open_work
+  if [ -n "$1" ]; then set -- -- "$1"; else set --; fi
+  case "$how" in
+    e)
+      new_key
+      set -- -R "$work/recipient" "$@"
+      ;;
+    r)
+      readers_file
+      set -- -R "$work/recipients" "$@"
+      ;;
+    p) set -- -p "$@" ;;
+  esac
+  age -e -a -o "$work/armour" "$@" ||
+    die 'age could not encrypt the paste, so nothing was pasted'
+  data="@$work/armour"
+}
+
+# new_key: make a new key for -e, put its public half in recipient in the
+# work folder, and set frag to #KEY. The key stays in this shell and goes to
+# age-keygen on standard input.
+new_key() {
   # age-keygen names the public key on standard error when its output is no
   # terminal. That line is dropped, and any other passed on.
   made="$(age-keygen </dev/null 2>"$work/keygen")" || {
@@ -211,11 +259,31 @@ encrypt() {
   age-keygen -y -o "$work/recipient" <<EOF || die 'age-keygen could not read the new key, so nothing was pasted'
 $key
 EOF
-  if [ -n "$1" ]; then set -- -- "$1"; else set --; fi
-  age -e -a -R "$work/recipient" -o "$work/armour" "$@" ||
-    die 'age could not encrypt the paste, so nothing was pasted'
-  data="@$work/armour"
   frag="#$key"
+}
+
+# readers_file: put the keys of -r in recipients in the work folder, one a
+# line, for age -R: an ssh key has blanks in it. A key goes in as it is, a
+# file with all of its lines. age skips the comments and names any line it
+# cannot use. The list is split at its line breaks, so that standard input
+# stays that of scrip, for -r /dev/stdin. With a here-document and read <&3
+# instead, dash 0.5.13 can drop keys or hang when standard input is closed.
+readers_file() {
+  : >"$work/recipients"
+  set -f
+  IFS="$nl"
+  for one in $readers; do
+    case "$one" in
+      age1* | ssh-*)
+        cat >>"$work/recipients" <<EOF
+$one
+EOF
+        ;;
+      *) { cat <"$one" && echo; } >>"$work/recipients" || die "cannot read $one" ;;
+    esac
+  done
+  unset IFS
+  set +f
 }
 
 # keep: copy the armour of a burn paste, which the server no longer has, to
@@ -324,7 +392,7 @@ paste_file() {
   if [ "$burn" = 1 ]; then query="${query:+$query&}burn=1"; fi
   open_state
   frag=''
-  if [ "$encrypt" = 1 ]; then encrypt "$1"; fi
+  if [ -n "$how" ]; then encrypt "$1"; fi
   out="$(curl -q -sS -w '\n%{http_code}' -H 'Accept: application/json' \
     --data-binary "$data" "$server/${query:+?$query}")" ||
     die "the request to $server failed"
@@ -406,9 +474,17 @@ EOF
   save "$slug"
 }
 
+# is_passphrase: whether the armour in body is of a passphrase paste. Only
+# the start of its second line counts, and nothing is decoded.
+is_passphrase() {
+  sed -n '2{p;q;}' "$work/body" | grep -q "^$scrypt"
+}
+
 # get_paste LINK: print the paste that LINK points to. LINK is a link to the
 # viewer or to /raw/, or a slug on the server of SCRIP_URL. A paste in the
-# armour of age is decrypted with the key after # in the link. No message
+# armour of age is decrypted with the key after # in the link and the files
+# of -i. Without either, age asks for the passphrase of a passphrase paste,
+# and any other paste gets ~/.ssh/id_ed25519 and ~/.ssh/id_rsa. No message
 # quotes LINK, since it may hold the key.
 get_paste() {
   parse_link "$1"
@@ -440,19 +516,46 @@ EOF
   )" || die "the request to $server failed"
   [ "$code" = 200 ] || refuse "$code" "$(head -n 1 "$work/body" | tr -cd '\040-\176')"
   # A server cannot make armour for a key it never saw, but it can send
-  # plaintext. A link with a key prints an encrypted paste or nothing.
+  # plaintext. A link with a key, or -i, prints an encrypted paste or
+  # nothing. For -i, that only stops plaintext: anyone who has the public
+  # key, the server too, can make armour for it.
   if ! head -n 1 "$work/body" | grep -qxF -e "$armour"; then
     [ -z "$key" ] || die 'this link holds a key, but the paste is not encrypted'
+    [ -z "$idents" ] || die '-i names a key file, but the paste is not encrypted'
     cat "$work/body"
     return
   fi
   if tr -d '\r' <"$work/head" | grep -qix 'x-scrip-burn: *1'; then burnt=1; fi
-  [ -n "$key" ] || die 'this paste is encrypted, and the link holds no key'
   need_age age 'an encrypted paste'
+  set --
+  while IFS= read -r one; do
+    if [ -n "$one" ]; then set -- "$@" -i "$one"; fi
+  done <<EOF
+$idents
+EOF
+  tried=''
+  if [ -z "$key" ] && [ "$#" -eq 0 ]; then
+    if is_passphrase; then
+      need_tty
+    else
+      for one in .ssh/id_ed25519 .ssh/id_rsa; do
+        if [ -n "${HOME:-}" ] && [ -f "$HOME/$one" ]; then
+          set -- "$@" -i "$HOME/$one"
+          tried="${tried:+$tried and }$HOME/$one"
+        fi
+      done
+      [ "$#" -gt 0 ] ||
+        die 'this paste is encrypted, and the link holds no key. If it was encrypted to your key, name your key file with -i'
+    fi
+  fi
   rc=0
-  age -d -i - "$work/body" 2>"$work/age" <<EOF || rc="$?"
+  if [ -n "$key" ]; then
+    age -d -i - "$@" "$work/body" 2>"$work/age" <<EOF || rc="$?"
 $key
 EOF
+  else
+    age -d "$@" "$work/body" 2>"$work/age" </dev/null || rc="$?"
+  fi
   if [ "$rc" -eq 0 ]; then burnt=''; fi
   # Above 128, a signal stopped age: SIGPIPE, most often, when a reader such
   # as head or a pager stops early. scrip then ends as cat would, with the
@@ -461,15 +564,19 @@ EOF
     tr -cd '\012\040-\176' <"$work/age" >&2
     exit "$rc"
   fi
-  # age ends each error with a line that asks for a report. The first line
-  # says what went wrong.
-  why="$(head -n 1 "$work/age" | tr -cd '\040-\176')"
+  # age ends each error with a line that asks for a report, and 1.4 can warn
+  # before it. The first error line says what went wrong.
+  why="$(sed -n '/^age: error: /{p;q;}' "$work/age" | tr -cd '\040-\176')"
+  [ -n "$why" ] || why="$(head -n 1 "$work/age" | tr -cd '\040-\176')"
   case "$key" in
     AGE-SECRET-KEY-PQ-*)
       version="$(age --version 2>&1 </dev/null | head -n 1 | tr -cd '\040-\176')"
       why="${why:+$why. }This paste needs age 1.3 or newer, and age --version prints ${version:-nothing}"
       ;;
   esac
+  if [ -n "$tried" ]; then
+    why="${why:+$why. }scrip tried $tried, as the link holds no key. Name another key file with -i"
+  fi
   die "cannot decrypt the paste${why:+: $why}"
 }
 
@@ -484,12 +591,36 @@ if [ "${1-}" = rm ]; then
 fi
 
 if [ "${1-}" = get ]; then
-  if [ "$#" -gt 2 ]; then
+  shift
+  # A file of -i that cannot be read stops the run before the request, so a
+  # burn paste stays on the server. A name that starts with - goes to age
+  # as ./NAME, since age reads -i - from standard input.
+  idents=''
+  while getopts hi: opt; do
+    case "$opt" in
+      h)
+        usage
+        exit 0
+        ;;
+      i)
+        case "$OPTARG" in '' | *"$nl"*) die '-i takes one file name' ;; esac
+        need_file "$OPTARG"
+        case "$OPTARG" in -*) OPTARG="./$OPTARG" ;; esac
+        idents="$idents$OPTARG$nl"
+        ;;
+      *)
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+  shift "$((OPTIND - 1))"
+  if [ "$#" -gt 1 ]; then
     usage >&2
     exit 2
   fi
-  if [ "$#" -eq 2 ]; then
-    get_paste "$2"
+  if [ "$#" -eq 1 ]; then
+    get_paste "$1"
   else
     line=''
     read -r line || :
@@ -501,11 +632,23 @@ fi
 
 ttl=''
 burn=0
-encrypt=0
-while getopts beht: opt; do
+how=''
+readers=''
+while getopts behpr:t: opt; do
   case "$opt" in
     b) burn=1 ;;
-    e) encrypt=1 ;;
+    e | p | r)
+      # -e, -r and -p exclude each other. -r can come more than once.
+      if [ -n "$how" ] && [ "$how" != "$opt" ]; then
+        usage >&2
+        exit 2
+      fi
+      how="$opt"
+      if [ "$opt" = r ]; then
+        case "$OPTARG" in '' | *"$nl"*) die '-r takes one key or one file name' ;; esac
+        readers="$readers$OPTARG$nl"
+      fi
+      ;;
     h)
       usage
       exit 0
@@ -527,9 +670,25 @@ if [ -n "$ttl" ]; then
     '' | *[!0-9]*) die "-t takes 90 (seconds), 10m, 2h or 7d, not $ttl" ;;
   esac
 fi
+# A file of -r that cannot be read stops the run before anything is pasted.
+while IFS= read -r one; do
+  case "$one" in
+    '' | age1* | ssh-*) ;;
+    *) need_file "$one" ;;
+  esac
+done <<EOF
+$readers
+EOF
 pick_server
-if [ "$encrypt" = 1 ]; then
-  need_age age -e
-  need_age age-keygen -e
-fi
+case "$how" in
+  e)
+    need_age age -e
+    need_age age-keygen -e
+    ;;
+  r) need_age age -r ;;
+  p)
+    need_age age -p
+    need_tty
+    ;;
+esac
 paste_file "${1-}"

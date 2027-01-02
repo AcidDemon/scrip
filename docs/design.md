@@ -408,43 +408,75 @@ page, a link preview of it and any HEAD request consume nothing. Only a read
 of `/raw/<slug>` deletes the paste: the button's POST, or any GET or POST
 such as one from curl.
 
-`scrip -e` and `scrip get` encrypt end to end, and age does all of the
-cryptography. The script has none of its own and no fallback. `-e` makes a
-new key with `age-keygen`, gets its recipient from `age-keygen -y`, encrypts
-to it in ASCII armour and pastes the armour like any other paste. The link it
-prints carries the secret key after `#`, which browsers and curl keep to
-themselves, so the server stores ciphertext and never sees the key.
+`scrip -e`, `-r` and `-p` encrypt end to end, and `scrip get` decrypts. age
+does all of the cryptography: the script has none of its own and no
+fallback. Each of the three options, which exclude each other, encrypts in
+ASCII armour and pastes the armour like any other paste. `-e` makes a new key
+with `age-keygen`, gets its recipient from `age-keygen -y` and encrypts to
+it. The link it prints carries the secret key after `#`, which browsers and
+curl keep to themselves, so the server stores ciphertext and never sees the
+key. `-r` takes a value that starts with `age1` or `ssh-` as a key and
+anything else as a file in the format of `age -R`, and stops before it picks
+a server if a file cannot be read. It writes the keys, and the files as they
+are, into one recipients file in the work folder and passes that to `age -R`:
+the shell has no arrays, and an ssh key holds blanks. age skips the key types
+it cannot use, and what it says about the keys goes to stderr unchanged.
+`-p` leaves the passphrase to `age -p`, which asks on `/dev/tty`. No option,
+argument or variable takes a passphrase, and scrip never reads one. Before
+it starts age, it checks that `/dev/tty` opens, and if it does not, stops
+with a message that names the missing terminal. The links of `-r` and `-p`
+hold no key.
+
 `scrip get` cuts the fragment off first and checks the rest of the link
 against the `SCRIP_URL` pattern and the slug pattern above. A fragment that
 starts with `AGE-SECRET-KEY-` in any letter case claims a key. If it is not a
 key in the exact shape that `age-keygen` writes, scrip stops before the
 request, so a burn paste whose link was cut short in a chat stays on the
-server. Otherwise it fetches `/raw/<slug>` with a curl config on standard
-input. The config caps the body at 64 MiB. Before 8.4.0, curl applies that
-cap only when the server sends the size first, as scrip does. A body whose
-first line is not exactly `-----BEGIN AGE ENCRYPTED FILE-----` byte for byte
-is printed as it is, without age, if the link holds no key. If it holds one,
-scrip prints nothing and stops. A server that never saw the key cannot make
-armour that decrypts with it, but it can send plaintext, which the reader
-would take for the encrypted paste. Armour needs the key, which goes to
-`age -d -i -` on standard input, and age writes the plaintext straight to
-stdout. If a signal stops age, most often
-SIGPIPE when the reader stops early, scrip exits with age's status and no
-error line, the same way a plain paste ends. The key is never an argument or
-in the environment, and scrip writes it to no file of its own. A variable
-that comes in from the environment keeps its export flag when the script
-assigns to it, so the script starts by unsetting every variable it uses
-for a key, a delete token, a slug, a link or a reply. Each run works
-in its own folder, `run.<host>.<pid>` in the state folder, made with a
-`mkdir` that fails if the name exists and removed on every exit. TMPDIR
-points into it, so that a shell that keeps here-documents in files (mksh,
-ksh, bash before 5.1) keeps them there. A run killed with SIGKILL leaves its
-folder behind, and the next `-e` or `get` on the same host removes the
-folders of that host's runs whose process is gone. The host is in the name
-because several hosts can share a home, and a process ID means nothing on
-another host. The server deletes a burn paste when it is read, so when
-decryption fails or a signal stops age, scrip copies its armour to
-`kept/<slug>.age` in the state folder, mode 600, before the folder goes.
+server. A file of `-i` that cannot be read stops it there too. Otherwise it
+fetches `/raw/<slug>` with a curl config on standard input. The config caps
+the body at 64 MiB. Before 8.4.0, curl applies that cap only when the server
+sends the size first, as scrip does. A body whose first line is not exactly
+`-----BEGIN AGE ENCRYPTED FILE-----` byte for byte is printed as it is,
+without age, if the link holds no key and there is no `-i`. Otherwise scrip
+prints nothing and stops. A server that never saw the key cannot make armour
+that decrypts with it, but it can send plaintext, which the reader would take
+for the encrypted paste. For `-i`, this only stops plaintext: age does not
+sign, and anyone who has the public key, the server too, can make armour
+for the key of `-i`. Armour goes to `age -d`, with the key of the link on
+standard input as `-i -` and each file of `-i` as an argument, since a path
+is no secret. A path that starts with `-` goes as `./` and the path, since
+age reads `-i -` from standard input. With neither a key nor `-i`, the second
+line of the armour tells the kind of paste. The format allows a passphrase
+only as the first and only stanza, so the second line of a passphrase paste
+starts with `YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdC`, the base64 of
+`age-encryption.org/v1`, a line break and `-> scrypt`. scrip compares that
+prefix and decodes nothing. Trying `age -d` with and without identities
+would leave only age's error text to tell the cases apart, and that text
+changes between versions. A passphrase paste goes to `age -d` after the same
+`/dev/tty` check, and age asks. Any other paste gets `~/.ssh/id_ed25519` and
+`~/.ssh/id_rsa`, those that exist, as `-i`. If neither exists, scrip stops
+with a message that names `-i`, and if age fails with them, the message names
+the files it tried. age writes the plaintext straight to stdout. When age
+fails, scrip passes on the first line of its stderr that starts with
+`age: error:`: age 1.4 can warn before that line, and ends every error with
+one that asks for a report. If a signal stops age, most often SIGPIPE when
+the reader stops early, scrip exits with age's status and no error line, the
+same way a plain paste ends.
+
+The key is never an argument or in the environment, and scrip writes it to
+no file of its own. A variable that comes in from the environment keeps its
+export flag when the script assigns to it, so the script starts by unsetting
+every variable it uses for a key, a delete token, a slug, a link or a reply.
+Each run works in its own folder, `run.<host>.<pid>` in the state folder,
+made with a `mkdir` that fails if the name exists and removed on every exit.
+TMPDIR points into it, so that a shell that keeps here-documents in files
+(mksh, ksh, bash before 5.1) keeps them there. A run killed with SIGKILL
+leaves its folder behind, and the next `-e`, `-r`, `-p` or `get` on the same
+host removes the folders of that host's runs whose process is gone. The host
+is in the name because several hosts can share a home, and a process ID means
+nothing on another host. The server deletes a burn paste when it is read, so
+unless age decrypts it in full, scrip copies its armour to `kept/<slug>.age`
+in the state folder, mode 600, before the folder goes.
 
 This origin serves anonymous hostile content, so the viewer is built defensively:
 
@@ -561,7 +593,7 @@ it.
 | property (proptest) | any chunking reassembles byte-identical, a file without CRLF and its boundary in it leaves a multipart upload byte-identical, slug distribution passes chi-square, the bucket never exceeds burst or goes negative, CIDR containment agrees with a reference implementation, a leading line always disarms the probe check |
 | integration | store against a temp DB: concurrent inserts on the PRIMARY KEY, quota refusal at the boundary, the reaper deleting exactly the expired rows |
 | API contract | the router on an ephemeral port: status codes, content types, CSP and nosniff on every response, the slug gate, 413 on oversize bodies |
-| client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token or key in the arguments of any program, no delete token or link in the environment of any program, the 64 MiB cap of `get`, plaintext for a link with a key, damaged keys in links; with `age` on the PATH, else skipped with a message: encrypted round trips, wrong keys, kept burn pastes, a reader that stops early, a hostile server on `get`, no key in any request or in the environment of any program, and nothing left behind, also after SIGKILL |
+| client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token or key in the arguments of any program, no delete token or link in the environment of any program, the 64 MiB cap of `get`, plaintext for a link with a key or for `-i`, damaged keys in links, usage errors such as two of `-e`, `-r` and `-p`, files of `-r` and `-i` that cannot be read, refused before any request; with `age` on the PATH, else skipped with a message: encrypted round trips, `-r` to age keys and to files of them, `get -i`, wrong keys and key files that do not fit, kept burn pastes, a reader that stops early, a hostile server on `get`, no key in any request or in the environment of any program, no secret key or passphrase on any command line, and nothing left behind, also after SIGKILL; with `ssh-keygen` as well: `-r` to ssh keys and to files of them, `get` with `-i` and with the keys in `~/.ssh`; with the `script` and `setsid` of util-linux as well: `-p` and passphrase pastes on a pseudo-terminal, a wrong passphrase, and without a terminal, the error before any request and a kept burn paste |
 | end-to-end | the release binary as a child process, driven over real sockets, including misbehaving clients, SIGTERM mid-connection, and every startup failure mode |
 | security | traversal and injection slugs, ban enforcement timing, rate limits per /32 and per /64, slowloris, an assertion that paste bytes never reach a `text/html` body, and that opening a burn paste's page never reads it |
 | fuzz | cargo-fuzz over the read loop, slug routing, the TOML loader, duration parsing, X-Forwarded-For, the PROXY protocol parser, and the multipart parser |
