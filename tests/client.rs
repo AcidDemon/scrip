@@ -611,6 +611,8 @@ async fn the_server_serves_the_client_with_its_base_url_as_default() {
     for base in [
         "https://t.local",
         "http://paste.example.com:8080/p/a_b~c.d-e",
+        // Only the built-in base_url itself goes without.
+        "http://localhost:8081",
     ] {
         let sv = serve(|c| c.base_url = base.into()).await;
         let (st, h, body) = get(sv.port, "/assets/scrip");
@@ -628,7 +630,10 @@ async fn the_server_serves_the_client_with_its_base_url_as_default() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_default_stays_empty_for_a_base_url_off_the_pattern() {
+async fn the_default_stays_empty_for_a_base_url_off_the_pattern_or_built_in() {
+    // An instance left at the built-in base_url. On a user's machine, that
+    // address names the user's own machine.
+    let built_in = scrip::config::Config::default().base_url;
     for base in [
         "https://t.local/it's",
         "https://t.local/$(touch x)",
@@ -637,6 +642,7 @@ async fn the_default_stays_empty_for_a_base_url_off_the_pattern() {
         "https://t.local/a\nb",
         "http://[::1]:8080",
         "https://t.local:8080x",
+        built_in.as_str(),
     ] {
         let sv = serve(|c| c.base_url = base.into()).await;
         let (st, _, body) = get(sv.port, "/assets/scrip");

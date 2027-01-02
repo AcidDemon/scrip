@@ -233,8 +233,9 @@ SCRIP_URL=https://paste.example.com scrip main.rs
 ```
 
 It has to have the shape that `tcp_delete_hint` asks of `base_url`. An
-instance whose `base_url` has another shape serves the script without an
-address, and then `SCRIP_URL` has to be set.
+instance whose `base_url` has another shape, or is left at the built-in
+`http://localhost:8080`, serves the script without an address, and then
+`SCRIP_URL` has to be set.
 
 `scrip rm` sends the token only to the server in use: the one in
 `SCRIP_URL`, or else the address the instance filled in. Anyone can put your

@@ -544,9 +544,12 @@ async fn landing(State(ctx): State<Arc<Ctx>>) -> Response {
 /// The command line client with this instance's address as its default
 /// server. The address goes between single quotes in a shell script, so it
 /// is written only when `base_url_is_shell_safe` rules out every character
-/// that could end them.
+/// that could end them. An instance left at `DEFAULT_BASE_URL` writes none
+/// either.
 fn client_script(base_url: &str) -> String {
-    if !crate::config::base_url_is_shell_safe(base_url) {
+    if base_url == crate::config::DEFAULT_BASE_URL
+        || !crate::config::base_url_is_shell_safe(base_url)
+    {
         return CLIENT.to_string();
     }
     CLIENT.replacen(
