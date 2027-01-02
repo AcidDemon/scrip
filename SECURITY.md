@@ -12,7 +12,7 @@ a week.
 
 ## Scope
 
-scrip is alpha and self-hosted. Reports should cover the code and its behavior
+scrip is beta and self-hosted. Reports should cover the code and its behavior
 on an operator's server. In scope:
 
 - reading, deleting, or overwriting a paste without its URL, delete token, or
