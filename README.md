@@ -10,7 +10,7 @@
   <a href="LICENSE"><img alt="MIT licensed" src="https://img.shields.io/badge/license-MIT-1f9e8f?style=flat-square"></a>
   <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-1.89%2B-1f9e8f?style=flat-square">
   <img alt="SQLite storage" src="https://img.shields.io/badge/storage-SQLite-1f9e8f?style=flat-square">
-  <img alt="alpha" src="https://img.shields.io/badge/status-alpha-f0a03c?style=flat-square">
+  <img alt="beta" src="https://img.shields.io/badge/status-beta-1f9e8f?style=flat-square">
 </p>
 
 <p align="center">
