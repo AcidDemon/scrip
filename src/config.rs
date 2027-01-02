@@ -695,6 +695,8 @@ mod tests {
         assert_eq!(c.asset_epoch, 3);
         assert!(c.clear_site_data);
         assert!(c.validate().is_ok());
+        let c: Config = toml::from_str("asset_epoch = 4294967295\n").unwrap();
+        assert_eq!(c.asset_epoch, u64::from(u32::MAX));
         assert!(toml::from_str::<Config>("asset_epoch = -1\n").is_err());
         assert!(toml::from_str::<Config>("asset_epoch = \"1\"\n").is_err());
         assert!(toml::from_str::<Config>("clear_site_data = \"yes\"\n").is_err());

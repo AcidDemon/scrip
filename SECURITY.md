@@ -76,9 +76,14 @@ from the browser itself and never asks the server. scrip registers no service
 worker, so any you find is not ours.
 
 1. Clean the server.
-2. Raise `asset_epoch` by one and restart. The tag is a hash of the epoch and
-   the vendored files, so every vendored address moves at once and no browser
-   reuses a copy it got before.
+2. Set `asset_epoch` to a new random number and restart, for example the
+   output of `od -An -N4 -tu4 /dev/urandom`. The tag is a hash of the epoch
+   and the vendored files, so every vendored address moves at once and no
+   browser reuses a copy it got before. Do not raise it by one. The vendored
+   files are public and the old epoch was in the config the intruder could
+   read, so they could work out the tag of the next epoch while they were in
+   and plant changed files under it, cached for a year. A random number is
+   one they could not guess.
 3. Turn on `clear_site_data` for 30 days, so that readers who come back within
    a month get it. Every HTML page scrip sends, the 404 page included, then
    carries `Clear-Site-Data: "cache", "storage"`. It costs something while it

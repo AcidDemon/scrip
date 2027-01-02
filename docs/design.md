@@ -529,10 +529,13 @@ They are served with the highlight worker under `/assets/<tag>/`, with
 once at start: a hash of `asset_epoch`, every vendored file with its length,
 and the worker's policy. Only that tag answers; any other gets a 404. The same
 epoch and files give the same tag after a restart. A new release that changes
-a file moves every address, and so does raising `asset_epoch` with the files
+a file moves every address, and so does a new `asset_epoch` with the files
 unchanged. That is what the epoch is for: after a break-in, browsers may hold
 a changed file under the current tag for a year, and the cleaned server would
-compute that tag again and never be asked.
+compute that tag again and never be asked. The new epoch has to be a random
+number. Everything else in the hash is public, and the old epoch sat in a
+config the intruder could read, so the tag of epoch plus one is one they could
+have planted files under in advance.
 
 A paste with ANSI escape sequences is shown in colour. `assets/ansi.js` reads
 the paste in one pass and knows nothing of the page. SGR sequences set

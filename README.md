@@ -528,7 +528,7 @@ lives at `/etc/scrip/scrip.toml` unless `--config` says otherwise.
 | `log_pastes` | `"url"`, `"off"` under encryption | success log detail: `"url"` stored id + size, `"full"` id + size + author IP, `"off"` size only |
 | `encrypt_at_rest` | `false` | seal new pastes with a key derived from their URL |
 | `contact_email` | unset | shown on the landing page for takedowns; unset hides the line |
-| `asset_epoch` | `0` | goes into the address of the vendored files; raise it by one after a break-in, see [After a break-in](SECURITY.md#after-a-break-in) |
+| `asset_epoch` | `0` | goes into the address of the vendored files; set it to a new random number after a break-in, see [After a break-in](SECURITY.md#after-a-break-in) |
 | `clear_site_data` | `false` | every HTML page tells browsers to clear this site's cache and storage; on for 30 days after a break-in, see [After a break-in](SECURITY.md#after-a-break-in) |
 
 Rate limits and connection caps key on the address for IPv4 and on the /64 for
