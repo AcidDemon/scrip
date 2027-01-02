@@ -563,6 +563,47 @@ server and that a reload shows nothing, and the status bar leaves out the
 expiry. On a 404 from that POST, the error text adds that the paste may have
 been read already.
 
+A paste whose first line is exactly `-----BEGIN AGE ENCRYPTED FILE-----`,
+ended by `\n`, `\r\n` or the end of the paste, is age armour, and view.js
+shows a note in its place. The armour reaches neither the DOM nor
+highlight.js nor ansi.js, and `render` returns at once while the note shows.
+The note is fixed text set with `textContent`. The one part from outside is
+the address of the page. The note tells the reader to run `scrip get`, paste
+the address and press Enter, and copy, `y` and a button next to the address
+put the whole address on the clipboard, not a command line. `scrip get`
+without an argument reads the link from standard input, while an argument
+would put the key in the shell history and, as long as `scrip get` runs, in
+the process list. Readers paste the address after `scrip get` on the
+command line anyway, as the client's usage line and habit teach, so the
+copy is made safe there unquoted. The whole address is the page's origin,
+path and fragment, without the query: `scrip get` ignores it, a crafted
+link can carry a command in it, and percent-encoding its `?` would move it
+into the path. Every character outside `A-Z a-z 0-9 - . _ ~ : / # %` is
+percent-encoded, a command put after the key included, so nothing in the
+copy can run a command or read a variable, and at the prompt of sh, bash,
+zsh, fish and csh it is one word. What `scrip get` accepts keeps its
+meaning, since its servers, slugs and keys use only those characters. zsh
+with `EXTENDED_GLOB` takes `#` for a pattern and refuses the word, and csh
+reads `#` as a comment outside its prompt; neither runs anything. A
+fragment that starts with `AGE-SECRET-KEY-`, in any letter case,
+claims a key. That is the test `scrip get` makes, and it stops before its
+request when the claimed key is not whole. On the page, such a fragment is
+cut after the key's prefix, so a screenshot does not carry the key. The
+note's third sentence, on the passphrase and the reader's own key, shows only
+when the fragment claims no key. The fragment is read from `location` for
+the claim test and the address, and for nothing else: no request carries it,
+nothing stores it, and with no rows on the page `selectLines` never runs to
+rewrite it. On the page of a burn paste whose address claims a key, view.js
+fetches nothing: the read would delete the paste and show only armour, and
+with a damaged key it would spend a paste that the whole key could still
+read. The note replaces the warning and its button there, and `y` is the one
+key that acts. When the fragment claims no key, the button reads the paste
+as before. If it is armour, the note says that the paste is gone from the
+server and that `scrip get` can no longer fetch it, copy is off, and
+download keeps the armour as `<slug>.age`: after that read, the armour is
+only in the page's memory. The note says what the paste looks like and no
+more: anybody can paste text that starts with the armour line.
+
 One constraint for the future: if this origin ever gains cookies or auth,
 pastes have to move to a separate origin first.
 

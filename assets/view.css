@@ -17,7 +17,7 @@ code {
    view.js shows the button and drops data-burn once the paste is shown. */
 body[data-burn] #bar { display: none; }
 body[data-burn] #c { min-height: 0; padding-bottom: 1rem; }
-#burnread, noscript button {
+#burnread, noscript button, #c .getcopy {
   font: inherit;
   color: inherit;
   background: none;
@@ -27,6 +27,9 @@ body[data-burn] #c { min-height: 0; padding-bottom: 1rem; }
   cursor: pointer;
 }
 #burnread { display: block; margin-top: 1rem; }
+/* The copy button next to the address in the note of an end-to-end
+   encrypted paste, small enough to sit in the line. */
+#c .getcopy { padding: 0 0.5rem; }
 #burnread[hidden] { display: none; }
 noscript form { padding: 0 1.25rem 2rem; }
 /* id beats the theme sheets' pre code.hljs padding, whatever their order */
@@ -75,10 +78,10 @@ noscript form { padding: 0 1.25rem 2rem; }
 }
 #bar button:hover, #bar a:hover, #bar button:focus-visible, #bar a:focus-visible { opacity: 1; }
 #bar svg { width: 12px; height: 12px; flex: none; }
-#copy.done { opacity: 1; color: #7ee787; border-color: #7ee787; }
-#copy.failed { opacity: 1; color: #ff7b72; border-color: #ff7b72; }
-body.light #copy.done { color: #116329; border-color: #116329; }
-body.light #copy.failed { color: #cf222e; border-color: #cf222e; }
+#copy.done, #c .getcopy.done { opacity: 1; color: #7ee787; border-color: #7ee787; }
+#copy.failed, #c .getcopy.failed { opacity: 1; color: #ff7b72; border-color: #ff7b72; }
+body.light #copy.done, body.light #c .getcopy.done { color: #116329; border-color: #116329; }
+body.light #copy.failed, body.light #c .getcopy.failed { color: #cf222e; border-color: #cf222e; }
 #copy.done svg, #copy.failed svg { display: none; }
 #wraptoggle.off, #linestoggle.off, #ansitoggle.off { opacity: 0.35; }
 #themepick {
@@ -137,6 +140,9 @@ body.light #copy.failed { color: #cf222e; border-color: #cf222e; }
 /* `#bar button` sets a display, which beats the browser's own [hidden]
    rule, so a bar control that render hides stayed on the page. */
 #bar [hidden] { display: none; }
+/* The note of an end-to-end encrypted paste hides the picker and every
+   toggle, which would leave two separators side by side. */
+#bar.e2e #langpick + .sep { display: none; }
 
 /* Phones: one row for the facts, one for the pickers, one for the buttons. */
 @media (max-width: 820px) {

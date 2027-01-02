@@ -144,6 +144,33 @@ Pastes expire after 30 days by default. The viewer's status bar shows how long
 a paste has left, rounded down, as in `expires in 29 d`. When the store is
 full, scrip may delete pastes older than half the retention before they expire.
 
+An [end-to-end encrypted paste](#end-to-end-encrypted-pastes), one whose first
+line is `-----BEGIN AGE ENCRYPTED FILE-----`, gets a note in place of its
+text, and the page decrypts nothing and sends the key nowhere. The note asks
+you to run `scrip get` in a shell, paste the address of the page and press
+Enter: without an argument, `scrip get` reads the link from standard input,
+which keeps the key out of your shell history and the process list. The page
+shows the address with the key cut short, so a screenshot does not give it
+away, while the button next to it, copy and `y` copy it with the whole key.
+The copy leaves out the query, which `scrip get` ignores and a crafted link
+could use to carry a command, and percent-encodes every character outside
+`A-Z a-z 0-9 - . _ ~ : / # %`, so it stays one word that runs nothing, also
+after `scrip get` on the command line.
+Copying puts the key on the clipboard, where a clipboard manager or clipboard
+sync, such as Windows clipboard history or Apple's Universal Clipboard, can
+keep it. The browser keeps the link too, in its history and the sync of
+history and open tabs, and any extension that can read the addresses of tabs
+can read it. Download saves the armour as `<slug>.age`, which `age -d` reads.
+A burn paste whose link holds a key is not read in the browser: the page
+could only show the armour, and the read would delete the paste, so the note
+takes the place of the warning and its "Show it once" button. Anything after
+`#` that starts with `AGE-SECRET-KEY-`, in any letter case, counts as a key
+here, even when it is cut short or damaged: `scrip get` refuses such a key
+before it asks the server, so the paste is still there for the whole link.
+Without a key in the link, that button reads a burn paste as before. If the
+paste turns out to be encrypted, the note says that it is gone from the
+server and asks you to download it before you close the page.
+
 ## Per-paste options
 
 HTTP uploads accept options in the query string, and the language also from a
