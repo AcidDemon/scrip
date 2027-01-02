@@ -502,6 +502,31 @@ server and that a reload shows nothing, and the status bar leaves out the
 expiry. On a 404 from that POST, the error text adds that the paste may have
 been read already.
 
+A paste whose first line is exactly `-----BEGIN AGE ENCRYPTED FILE-----`,
+ended by `\n`, `\r\n` or the end of the paste, is age armour, and view.js
+shows a note in its place. The armour reaches neither the DOM nor
+highlight.js nor ansi.js, and `render` returns at once while the note shows.
+The note is fixed text set with `textContent`. The one part from outside is
+the address of the page, in a `scrip get` line that copy, `y` and a button
+next to the line put on the clipboard. On the page, a fragment that starts
+with `AGE-SECRET-KEY-`, in any letter case, is cut after the key's prefix, so
+a screenshot does not carry the key. In the address of that line, every
+character outside those RFC 3986 allows is percent-encoded, and so are `'`
+and `!`, so a crafted link cannot leave the single quotes in sh, fish or csh.
+The fragment is read from `location` for the key test and the line, and for
+nothing else: no request carries it, nothing stores it, and with no rows on
+the page `selectLines` never runs to rewrite it. Whether the address holds a
+key is the test `scrip get` makes: `AGE-SECRET-KEY-1` or
+`AGE-SECRET-KEY-PQ-1`, 58 characters out of `0-9A-Z`, and nothing else. The
+read of a burn paste whose address holds a key would delete it and show only
+armour, so on its page view.js fetches nothing, the note replaces the warning
+and its button, and `y` is the one key that acts. Without a key, the button
+reads the paste as before. If it is armour,
+the note says that the paste is gone from the server and that `scrip get` can
+no longer fetch it, copy is off, and download keeps the armour as
+`<slug>.age`. The note says what the paste looks like and no more: anybody
+can paste text that starts with the armour line.
+
 One constraint for the future: if this origin ever gains cookies or auth,
 pastes have to move to a separate origin first.
 

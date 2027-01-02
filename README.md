@@ -141,6 +141,22 @@ Pastes expire after 30 days by default. The viewer's status bar shows how long
 a paste has left, rounded down, as in `expires in 29 d`. When the store is
 full, scrip may delete pastes older than half the retention before they expire.
 
+An [end-to-end encrypted paste](#end-to-end-encrypted-pastes), one whose first
+line is `-----BEGIN AGE ENCRYPTED FILE-----`, gets a note in place of its
+text, and the page decrypts nothing and sends the key nowhere. The note gives
+the `scrip get` line that reads the paste, with the address of the page, next
+to a button that copies it. The page shows the key in that line cut short, so
+a screenshot does not give it away, while the button, copy and `y` copy the
+whole line. Given as an argument, the link ends up in your shell history with
+its key; `scrip get` without an argument reads it from standard input
+instead. Download saves the armour as `<slug>.age`, which `age -d` reads. A
+burn paste whose link holds a key is not read in the browser: the page could
+only show the armour, and the read would delete the paste, so the note takes
+the place of the warning and its "Show it once" button. Without a key in the
+link, that button reads a burn paste as before. If the paste turns out to be
+encrypted, the note says that it is gone from the server and asks you to
+download it now.
+
 ## Per-paste options
 
 HTTP uploads accept options in the query string. TCP uploads use the defaults:

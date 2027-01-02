@@ -6,6 +6,7 @@ const vm = require("node:vm");
 
 const SOURCE = fs.readFileSync(path.join(__dirname, "../../assets/view.js"), "utf8");
 const ANSI = fs.readFileSync(path.join(__dirname, "../../assets/ansi.js"), "utf8");
+const ORIGIN = "https://paste.example";
 
 // Elements below `el` that carry every class of a ".a.b" selector.
 function find(el, selector) {
@@ -162,16 +163,19 @@ function fakeClock() {
   };
 }
 
-// Opens /abc<search><hash> with localStorage holding `saved` and the local
-// clock at localMs; the fetch of the paste answers `status` with `body` and
-// `headers`. ansi.js loads before view.js, as in view.html, unless `ansi`
-// is false. `copied` collects what the copy button writes, `downloads` the
-// blobs the download button saves, `fetches` the method and URL of each
-// fetch and `opened` each URL that window.open got. With copyFails the
-// clipboard refuses every write and `copied` stays empty. With burn the page
-// is the one a burn paste gets: data-burn on the body and the button hidden,
-// as the server sends them. With bodyFails the headers arrive and reading
-// the body fails, as when the connection breaks.
+// Opens /abc<search><hash> on ORIGIN with localStorage holding `saved` and
+// the local clock at localMs; the fetch of the paste answers `status` with
+// `body` and `headers`. ansi.js loads before view.js, as in view.html,
+// unless `ansi` is false. `copied` collects what the copy button writes,
+// `downloads` the blobs the download button saves and `downloadNames` the
+// names it saves them under, `fetches` the method and URL of each fetch,
+// `opened` each URL that window.open got and `replaced` each URL that
+// history.replaceState got. With copyFails the clipboard refuses every
+// write and `copied` stays empty. With burn the page is the one a burn
+// paste gets: data-burn on the body and the button hidden, as the server
+// sends them. With bodyFails the headers arrive and reading the body fails,
+// as when the connection breaks. With hold the fetch answers only when the
+// test calls release().
 //
 // `worker` says what new Worker() gives the page. With "answer", the
 // default, the worker is ready at once and answers each job as
@@ -198,6 +202,7 @@ async function openPaste({
   burn = false,
   worker = "answer",
   clock = false,
+  hold = false,
 }) {
   const elements = {};
   const element = (id) => {
@@ -224,7 +229,10 @@ async function openPaste({
   const detected = [];
   const fetches = [];
   const opened = [];
+  const downloadNames = [];
+  const replaced = [];
   const workers = [];
+  const held = [];
   const timers = clock ? fakeClock() : { setTimeout, clearTimeout };
   let selected = false;
   class StubWorker {
@@ -269,7 +277,12 @@ async function openPaste({
   const context = {
     document: {
       getElementById: element,
-      createElement: (tag) => stubElement(tag),
+      createElement(tag) {
+        const el = stubElement(tag);
+        // A link the page clicks is a download.
+        if (tag === "a") el.click = () => downloadNames.push(el.download);
+        return el;
+      },
       createDocumentFragment() {
         const frag = stubElement("#fragment");
         frag.isFragment = true;
@@ -312,19 +325,25 @@ async function openPaste({
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
     },
-    location: { pathname: "/abc", search, hash },
-    history: { replaceState() {} },
+    location: { pathname: "/abc", search, hash, href: ORIGIN + "/abc" + search + hash },
+    history: {
+      replaceState(state, title, url) {
+        replaced.push(url);
+      },
+    },
     URLSearchParams,
     Blob,
     Date: LocalDate,
     fetch(url, options = {}) {
       fetches.push({ method: options.method || "GET", url });
-      return Promise.resolve({
+      const response = {
         ok: status >= 200 && status < 300,
         status,
         headers: new Headers(headers),
         text: () => (bodyFails ? Promise.reject(new TypeError("network error")) : Promise.resolve(body)),
-      });
+      };
+      if (!hold) return Promise.resolve(response);
+      return new Promise((resolve) => held.push(() => resolve(response)));
     },
     Promise,
     setTimeout: timers.setTimeout,
@@ -351,14 +370,17 @@ async function openPaste({
     select,
     copied,
     downloads,
+    downloadNames,
     highlighted,
     detected,
     fetches,
     opened,
+    replaced,
     workers,
     tick: timers.tick,
+    release: () => held.splice(0).forEach((answer) => answer()),
     body: context.document.body,
   };
 }
 
-module.exports = { openPaste };
+module.exports = { openPaste, ORIGIN };
