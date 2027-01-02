@@ -3266,8 +3266,45 @@ async fn r_encrypts_to_age_keys_and_get_reads_them_with_i() {
     let link = local(&url, sv.port);
     read_back(&get("-one", &link), &words, "a name that starts with -");
     read_back(&get("-", &link), &words, "a file named -");
+
+    // -r /dev/stdin reads the keys that come on standard input, also after
+    // a file of -r, when the paste is in a file. A paste on standard input
+    // goes to age as the keys, and age refuses it.
+    let one_keys = user.file("one.keys", format!("{one_pub}\n").as_bytes());
+    let both = format!("{one_pub}\n{two_pub}\n");
+    let cases: [(&[&str], &str); 2] = [
+        (&["-r", "/dev/stdin", &file], &both),
+        (&["-r", &one_keys, "-r", "/dev/stdin", &file], &two_pub),
+    ];
+    for (args, input) in cases {
+        let url = printed_plain_link(&user.run(args, input.as_bytes()));
+        let link = local(&url, sv.port);
+        for key in [&one, &two] {
+            read_back(&get(key, &link), &words, &format!("{args:?} and {key}"));
+        }
+    }
+    let o = user.run(&["-r", "/dev/stdin"], &words);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
+    let err = text(&o.stderr);
+    assert!(
+        err.ends_with("scrip: age could not encrypt the paste, so nothing was pasted\n"),
+        "{err:?}"
+    );
+
+    // With standard input closed, -r /dev/stdin cannot read, and the run
+    // stops before the request.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "exec sh \"$0\" \"$@\" <&-", SCRIPT_PATH])
+        .args(["-r", "/dev/stdin", &file]);
+    user.setup(&mut cmd);
+    let o = finish(cmd.spawn().unwrap());
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
+    let err = text(&o.stderr);
+    assert!(err.ends_with("scrip: cannot read /dev/stdin\n"), "{err:?}");
     assert_eq!(entries(&user.folder()), ["tokens"]);
-    assert_eq!(lines(&user).len(), 6, "a token for each paste");
+    assert_eq!(lines(&user).len(), 8, "a token for each paste");
     no_secret_in(&log, &["AGE-SECRET-KEY-"]);
 }
 
@@ -3543,6 +3580,17 @@ async fn a_key_file_that_does_not_fit_prints_nothing_and_a_burn_paste_is_kept() 
             "{misfit}. scrip tried {}, as the link holds no key. Name another key file with -i",
             ssh.join("id_ed25519").display()
         )
+    );
+    // With -i, or with a key in the link, get tries no key of its own.
+    assert_eq!(
+        one_error(&user.run(&["get", "-i", &two, &link], b"")),
+        misfit
+    );
+    let (_, other) = printed_link(&user.run(&["-e"], b"another paste\n"));
+    let err = one_error(&user.run(&["get", &format!("{link}#{other}")], b""));
+    assert!(
+        err.starts_with(misfit) && !err.contains("scrip tried"),
+        "{err:?}"
     );
     std::fs::remove_file(ssh.join("id_ed25519")).unwrap();
     // Without HOME, get tries no key of its own.

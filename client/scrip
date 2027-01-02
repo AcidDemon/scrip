@@ -265,12 +265,15 @@ EOF
 # readers_file: put the keys of -r in recipients in the work folder, one a
 # line, for age -R: an ssh key has blanks in it. A key goes in as it is, a
 # file with all of its lines. age skips the comments and names any line it
-# cannot use.
+# cannot use. The list is split at its line breaks, so that standard input
+# stays that of scrip, for -r /dev/stdin. With a here-document and read <&3
+# instead, dash 0.5.13 can drop keys or hang when standard input is closed.
 readers_file() {
   : >"$work/recipients"
-  while IFS= read -r one; do
+  set -f
+  IFS="$nl"
+  for one in $readers; do
     case "$one" in
-      '') ;;
       age1* | ssh-*)
         cat >>"$work/recipients" <<EOF
 $one
@@ -278,9 +281,9 @@ EOF
         ;;
       *) { cat <"$one" && echo; } >>"$work/recipients" || die "cannot read $one" ;;
     esac
-  done <<EOF
-$readers
-EOF
+  done
+  unset IFS
+  set +f
 }
 
 # keep: copy the armour of a burn paste, which the server no longer has, to
@@ -514,7 +517,8 @@ EOF
   [ "$code" = 200 ] || refuse "$code" "$(head -n 1 "$work/body" | tr -cd '\040-\176')"
   # A server cannot make armour for a key it never saw, but it can send
   # plaintext. A link with a key, or -i, prints an encrypted paste or
-  # nothing.
+  # nothing. For -i, that only stops plaintext: anyone who has the public
+  # key, the server too, can make armour for it.
   if ! head -n 1 "$work/body" | grep -qxF -e "$armour"; then
     [ -z "$key" ] || die 'this link holds a key, but the paste is not encrypted'
     [ -z "$idents" ] || die '-i names a key file, but the paste is not encrypted'

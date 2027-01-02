@@ -303,7 +303,17 @@ starts with `age1` or `ssh-`. `-r` can come more than once. If scrip cannot
 read a file, it stops before anything is pasted. age skips key types it
 cannot use, such as ecdsa, and refuses to mix post-quantum age keys with
 classic ones or with ssh keys. What age says about the keys goes to stderr
-as it is.
+as it is. Every key in a file can read the paste. In a copy of
+`github.com/<user>.keys`, that is each of the reader's devices with a key on
+GitHub, old ones too. GitHub, and whoever holds that account name today,
+decides what is in that file, and a name that was given up can belong to
+someone else now. Fetch it over https yourself and look at it before you use
+it. For a paste that matters, compare `ssh-keygen -lf FILE` with the reader
+over another channel. Keep the checked copy and use it again, rather than
+fetching it for each paste. A keys file can also name age plugins, and age
+runs `age-plugin-NAME` from the PATH for them. age does not sign, so anyone
+who has one of the keys, the server too, can make a paste that decrypts with
+it, and a paste made with `-r` does not show who made it.
 
 `-p` encrypts with a passphrase. age asks for it twice on the terminal, and
 if you leave it empty, makes one up and shows it. scrip never sees the
@@ -348,10 +358,13 @@ file name. `scrip get` refuses a paste larger than 64 MiB, which is 128 times
 the default `max_paste_bytes`.
 
 The operator of the server cannot read these pastes, and cannot tell what one
-holds apart from its size. A takedown works only from a link that someone
-reports. For a paste made with `-e`, the report has to carry the whole link
-with its key. For a paste made with `-r` or `-p`, the operator can delete it
-with [`scrip rm`](#admin), but cannot look at it.
+holds apart from its size. A paste encrypted to an ssh key carries a short
+tag of that key, so whoever has the paste can check it against published
+keys and tell who it is for. Use an age key when that matters. A takedown
+works only from a link that someone reports. For a paste made with `-e`, the
+report has to carry the whole link with its key. For a paste made with `-r`
+or `-p`, the operator can delete it with [`scrip rm`](#admin), but cannot
+look at it.
 
 The install line under [Command line client](#command-line-client) fetches
 the client from the same server, and a copy from an operator you distrust

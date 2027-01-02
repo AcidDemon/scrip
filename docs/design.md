@@ -420,7 +420,9 @@ sends the size first, as scrip does. A body whose first line is not exactly
 without age, if the link holds no key and there is no `-i`. Otherwise scrip
 prints nothing and stops. A server that never saw the key cannot make armour
 that decrypts with it, but it can send plaintext, which the reader would take
-for the encrypted paste. Armour goes to `age -d`, with the key of the link on
+for the encrypted paste. For `-i`, this only stops plaintext: age does not
+sign, and anyone who has the public key, the server too, can make armour
+for the key of `-i`. Armour goes to `age -d`, with the key of the link on
 standard input as `-i -` and each file of `-i` as an argument, since a path
 is no secret. A path that starts with `-` goes as `./` and the path, since
 age reads `-i -` from standard input. With neither a key nor `-i`, the second
