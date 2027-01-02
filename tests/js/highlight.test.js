@@ -405,11 +405,41 @@ test("text selected in plain rows holds the coloured rows until the selection is
   page.tick(150);
   page.select(true);
   answer(page, { named: true, lang: "rust", html: RUST });
-  page.tick(1500);
+  page.tick(2500);
   assert.deepEqual(spans(page), [], "still plain while text is selected");
+  // The answer stopped the 2 s limit, which would have ended the job here.
+  assert.equal(worker(page).terminated, false);
+  assert.equal(page.elements.facts.textContent, FACTS);
   page.select(false);
   assert.notDeepEqual(spans(page), []);
   assert.equal(page.elements.c.className, "language-rust hljs lines");
+});
+
+test("text selected in coloured rows does not hold the rows of another language", async () => {
+  const page = await open();
+  ready(page);
+  answer(page, { named: false, lang: "rust", html: RUST });
+  page.select(true);
+  pick(page, "go");
+  page.tick(100);
+  const go = '<span class="hljs-keyword">func</span> main() {\n    x := 1\n}\n';
+  answer(page, { named: true, lang: "go", html: go });
+  assert.equal(page.elements.c.innerHTML, lineMarkup(go));
+  assert.equal(page.elements.c.className, "language-go hljs lines");
+});
+
+test("a message from a stopped worker is ignored, so the next one waits for its own ready", async () => {
+  const page = await open();
+  const first = worker(page);
+  ready(page);
+  pick(page, "go");
+  assert.equal(first.terminated, true);
+  const second = worker(page);
+  assert.notEqual(second, first);
+  first.postLate({ ready: true });
+  assert.deepEqual(second.jobs, [], "the new worker got a job before it was ready");
+  second.post({ ready: true });
+  assert.deepEqual(second.jobs.map((job) => [job.id, job.lang]), [[2, "go"]]);
 });
 
 test("a later job replaces an answer that waits for a selection", async () => {
