@@ -64,3 +64,47 @@ These documented behaviors are out of scope:
 operational notes. Running scrip without a reverse proxy in front, or with one
 whose address is not in `trusted_proxies`, breaks the assumption every
 per-source control rests on.
+
+### After a break-in
+
+Someone who could change files on the server can leave two things behind in
+the browsers that visited while they were in. One is a changed vendored file:
+those are served under `/assets/<tag>/` with a one-year `immutable` cache, and
+a cleaned server computes the same tag, so those browsers never ask for the
+file again. The other is a service worker, which answers this origin's pages
+from the browser itself and never asks the server. scrip registers no service
+worker, so any you find is not ours.
+
+1. Clean the server.
+2. Raise `asset_epoch` by one and restart. The tag is a hash of the epoch and
+   the vendored files, so every vendored address moves at once and no browser
+   reuses a copy it got before.
+3. Turn on `clear_site_data` for 30 days, so that readers who come back within
+   a month get it. Every HTML page scrip sends, the 404 page included, then
+   carries `Clear-Site-Data: "cache", "storage"`. It costs something while it
+   is on: browsers fetch the vendored files again on every page, and a theme a
+   reader picks is forgotten at the next page load. Turn it off after the 30
+   days and restart.
+4. Tell readers that anyone who opened an encrypted link, or typed a
+   passphrase, while the server was not clean should treat that paste as read.
+5. Know what step 3 does about a service worker. We checked on 127.0.0.1 with
+   a worker registered at `/sw.js`, a path scrip does not serve, in headless
+   Chromium 152 and Firefox 155 on Linux:
+   - Chromium drops the worker at the first page load. The browser fetches
+     either `/favicon.ico` or the worker's own script to check for an update.
+     Both get scrip's 404 page with the header, and the next page comes from
+     scrip. A worker that passed pages through from scrip was also dropped,
+     but the page load it was handling never finished; the reader's next load
+     worked.
+   - Firefox deletes the worker's registration at the first page load, when
+     its update check gets the 404 page with the header. A worker that answers
+     pages from its own cache keeps answering, in new tabs too, until Firefox
+     is restarted; after that it is gone. A worker that passed pages through
+     from scrip was dropped at once.
+   - Without the header, the 404 alone removed nothing in either browser. The
+     worker kept answering, in Firefox across a restart too.
+   - We could not check Safari, any mobile browser, or a browser with a
+     window.
+
+   A reader whose pages still look wrong after that can clear the site's data
+   in the browser settings, or restart Firefox.

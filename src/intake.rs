@@ -41,6 +41,8 @@ pub struct Ctx {
     pub inflight: Arc<ByteBudget>,
     /// When a refusal by `inflight` was last logged.
     pub budget_warned: Mutex<Option<std::time::Instant>>,
+    /// The vendored tag and the shells, from `config.asset_epoch`.
+    pub pages: crate::http::Pages,
 }
 
 impl Ctx {
@@ -61,6 +63,7 @@ impl Ctx {
                 usize::try_from(config.max_inflight_bytes).unwrap_or(usize::MAX),
             )),
             budget_warned: Mutex::new(None),
+            pages: crate::http::Pages::new(config.asset_epoch),
             slugs: Box::new(|| random_base36(SLUG_LEN)),
             store,
             config,

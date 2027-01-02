@@ -488,12 +488,19 @@ This origin serves anonymous hostile content, so the viewer is built defensively
   to the page's. This one lets the worker load highlight.js and its grammars
   from this origin and nothing else: no `eval`, no `data:` scripts, no
   `fetch`
-- `Permissions-Policy: camera=(), microphone=(), geolocation=()` on every HTML
+- `Permissions-Policy: camera=(), microphone=(), geolocation=(),
+  publickey-credentials-get=(), publickey-credentials-create=()` on every HTML
   response, since the viewer uses none of them
 - `Referrer-Policy: no-referrer` on every response: under `encrypt_at_rest` the
   URL path is the decryption key, and a default policy would hand it to every
   host a paste links out to
 - `X-Content-Type-Options: nosniff` on every response, no exceptions
+- `Clear-Site-Data: "cache", "storage"` on every HTML response, the 404 page
+  included, while `clear_site_data` is on, and on nothing else. It is for the
+  weeks after a break-in; see "After a break-in" in `SECURITY.md`
+- no service worker: nothing under `assets/` mentions one, and a test keeps it
+  that way. A worker registered during a break-in would answer this origin's
+  pages from the browser, past any clean-up of the server
 - raw responses are always `text/plain; charset=utf-8`
 - the page sends paste text to the highlight worker as a string. It writes
   the markup the worker sends back with `innerHTML`, its only use of
@@ -516,6 +523,16 @@ This origin serves anonymous hostile content, so the viewer is built defensively
 
 highlight.js and its themes are embedded in the binary with `include_str!`, so
 the viewer pulls nothing from a CDN and the CSP can stay this tight.
+
+They are served with the highlight worker under `/assets/<tag>/`, with
+`Cache-Control: public, max-age=31536000, immutable`. scrip computes the tag
+once at start: a hash of `asset_epoch`, every vendored file with its length,
+and the worker's policy. Only that tag answers; any other gets a 404. The same
+epoch and files give the same tag after a restart. A new release that changes
+a file moves every address, and so does raising `asset_epoch` with the files
+unchanged. That is what the epoch is for: after a break-in, browsers may hold
+a changed file under the current tag for a year, and the cleaned server would
+compute that tag again and never be asked.
 
 A paste with ANSI escape sequences is shown in colour. `assets/ansi.js` reads
 the paste in one pass and knows nothing of the page. SGR sequences set
