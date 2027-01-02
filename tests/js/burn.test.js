@@ -38,6 +38,15 @@ test("the page of a burn paste fetches nothing before the click", async () => {
   assert.equal(page.elements.rawlink.href, undefined, "no raw link");
 });
 
+test("the page of a burn paste starts its highlight worker with the read, not before", async () => {
+  const page = await openBurn();
+  await settle();
+  assert.deepEqual(page.workers, []);
+  await clickRead(page);
+  assert.equal(page.workers.length, 1);
+  assert.deepEqual(page.fetches, [{ method: "POST", url: "/raw/abc" }]);
+});
+
 test("no key acts before the paste is shown", async () => {
   const page = await openBurn();
   for (const key of ["y", "r", "d", "w", "l", "c"]) page.press(key);

@@ -120,9 +120,10 @@ async fn view_page_exists_and_missing_slug_is_404() {
     let (st, _, page) = get(sv.port, &format!("/{slug}"));
     assert_eq!(st, 200);
     let page = String::from_utf8(page).unwrap();
-    assert!(page.contains(&vendored("hl.js")));
     assert!(page.contains("/assets/view.js"));
-    assert!(page.contains(&vendored("nix.js")));
+    // highlight.js and its grammars run in the worker, never on the page.
+    assert!(!page.contains("hl.js"), "{page}");
+    assert!(!page.contains("nix.js"), "{page}");
     // The bar the viewer script wires itself to. A shell that lost one of
     // these still renders, and the feature attached to it silently stops.
     for id in [
@@ -1077,16 +1078,11 @@ async fn burn_page_is_the_viewer_waiting_for_a_click() {
         "{page}"
     );
     assert!(!page.contains("loading…"), "{page}");
-    for script in [
-        vendored("hl.js"),
-        vendored("nix.js"),
-        "/assets/log.js".into(),
-        "/assets/ansi.js".into(),
-        "/assets/view.js".into(),
-    ] {
+    for script in ["/assets/ansi.js", "/assets/view.js"] {
         let tag = format!(r#"<script src="{script}"></script>"#);
         assert!(page.contains(&tag), "missing {tag}");
     }
+    assert_eq!(page.matches("<script").count(), 2, "{page}");
     for id in [
         "incomplete",
         "bar",
@@ -1570,7 +1566,12 @@ async fn the_log_grammar_is_served_and_loaded() {
     // text and would win detection on ordinary pastes.
     assert!(js.contains("disableAutodetect: true"), "{js:?}");
 
-    // The viewer must load the grammar script.
+    // The highlight worker loads the grammar script, and the viewer page
+    // does not.
+    let (st, _, worker) = get(sv.port, &vendored("hlworker.js"));
+    assert_eq!(st, 200);
+    let worker = String::from_utf8(worker).unwrap();
+    assert!(worker.contains(r#""/assets/log.js""#), "{worker:?}");
     let (_, _, body) = post(sv.port, b"hello", "");
     let slug = String::from_utf8(body)
         .unwrap()
@@ -1581,7 +1582,7 @@ async fn the_log_grammar_is_served_and_loaded() {
         .to_string();
     let (_, _, page) = get(sv.port, &format!("/{slug}"));
     let page = String::from_utf8(page).unwrap();
-    assert!(page.contains("/assets/log.js"), "{page:?}");
+    assert!(!page.contains("log.js"), "{page:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

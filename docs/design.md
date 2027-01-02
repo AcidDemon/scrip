@@ -443,8 +443,15 @@ This origin serves anonymous hostile content, so the viewer is built defensively
   host a paste links out to
 - `X-Content-Type-Options: nosniff` on every response, no exceptions
 - raw responses are always `text/plain; charset=utf-8`
-- paste bytes enter the DOM through `textContent` and nothing else, then
-  highlight.js runs on the element. `innerHTML` never sees paste bytes.
+- the page sends paste text to the highlight worker as a string. It writes
+  the markup the worker sends back with `innerHTML`, its only use of
+  `innerHTML`, and only after `safeMarkup` has found nothing in it but
+  `span` tags with a class, closing `span` tags, the five character
+  references highlight.js writes, and text without `<` or `&`. Markup that
+  fails the check is never written; the paste shows as plain rows instead.
+  Plain rows, ANSI colours and all other paste text go in through
+  `textContent`. The page terminates a worker whose pass takes longer than
+  2 seconds.
 
 highlight.js and its themes are embedded in the binary with `include_str!`, so
 the viewer pulls nothing from a CDN and the CSP can stay this tight.
