@@ -366,7 +366,7 @@ EOF
   unsaved=''
   rmdir "$lockdir/$$"
   rm "$lockdir/owner"
-  rmdir "$lockdir"
+  rmdir "$lockdir" 2>/dev/null || :
   lockdir=''
 }
 

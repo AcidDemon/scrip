@@ -1909,6 +1909,148 @@ exec '{}' "$@"
     assert_eq!(entries(&user.folder()), ["tokens"]);
 }
 
+/// A run that has removed its owner file must still exit 0 when the next run
+/// takes the lock before it removes the lock folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_survives_the_next_run_taking_the_lock_while_it_releases() {
+    if skip("a_run_survives_the_next_run_taking_the_lock_while_it_releases") {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    let real_mkdir = which("mkdir", &user.path).expect("mkdir on the PATH");
+    let real_mv = which("mv", &user.path).expect("mv on the PATH");
+    let real_rm = which("rm", &user.path).expect("rm on the PATH");
+    let real_rmdir = which("rmdir", &user.path).expect("rmdir on the PATH");
+    let shims = user.dir.path().join("shims");
+    std::fs::create_dir(&shims).unwrap();
+    let flags = user.dir.path().join("flags");
+    std::fs::create_dir(&flags).unwrap();
+    let mkdir = shims.join("mkdir");
+    std::fs::write(
+        &mkdir,
+        format!(
+            r#"#!/bin/sh
+case "$1" in */lock) ;; *) exec '{}' "$@" ;; esac
+'{}' "$@" 2>/dev/null
+exit 0
+"#,
+            real_mkdir.display(),
+            real_mkdir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mkdir, Permissions::from_mode(0o755)).unwrap();
+    let mv = shims.join("mv");
+    std::fs::write(
+        &mv,
+        format!(
+            r#"#!/bin/sh
+if [ ! -e '{}/one' ]; then
+  : > '{}/one'
+  exec '{}' "$@"
+fi
+: > '{}/b_locked'
+i=0
+while [ ! -e '{}/a_done' ] && [ "$i" -lt 1000 ]; do
+  sleep 0.01
+  i=$((i + 1))
+done
+exec '{}' "$@"
+"#,
+            flags.display(),
+            flags.display(),
+            real_mv.display(),
+            flags.display(),
+            flags.display(),
+            real_mv.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mv, Permissions::from_mode(0o755)).unwrap();
+    let rm = shims.join("rm");
+    std::fs::write(
+        &rm,
+        format!(
+            r#"#!/bin/sh
+case "$1" in */lock/owner) ;; *) exec '{}' "$@" ;; esac
+if [ ! -e '{}/owner_removed' ]; then
+  '{}' "$@" || exit $?
+  : > '{}/owner_removed'
+  i=0
+  while [ ! -e '{}/b_locked' ] && [ "$i" -lt 1000 ]; do
+    sleep 0.01
+    i=$((i + 1))
+  done
+  exit 0
+fi
+exec '{}' "$@"
+"#,
+            real_rm.display(),
+            flags.display(),
+            real_rm.display(),
+            flags.display(),
+            flags.display(),
+            real_rm.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&rm, Permissions::from_mode(0o755)).unwrap();
+    let rmdir = shims.join("rmdir");
+    std::fs::write(
+        &rmdir,
+        format!(
+            r#"#!/bin/sh
+case "$1" in */lock) ;; *) exec '{}' "$@" ;; esac
+if [ ! -e '{}/a_done' ]; then
+  if '{}' "$@"; then
+    : > '{}/a_done'
+    exit 0
+  else
+    status=$?
+    : > '{}/a_done'
+    exit "$status"
+  fi
+fi
+exec '{}' "$@"
+"#,
+            real_rmdir.display(),
+            flags.display(),
+            real_rmdir.display(),
+            flags.display(),
+            flags.display(),
+            real_rmdir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&rmdir, Permissions::from_mode(0o755)).unwrap();
+    let mut path = OsString::from(&shims);
+    path.push(":");
+    path.push(&user.path);
+    user.path = path;
+
+    let first = user.spawn(Path::new(SCRIPT_PATH), &[], b"first\n");
+    let owner_removed = flags.join("owner_removed");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !owner_removed.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "run A did not remove the owner file"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let second = user.spawn(Path::new(SCRIPT_PATH), &[], b"second\n");
+    let first_url = printed_url(&finish(first));
+    let second_url = printed_url(&finish(second));
+
+    let mut want = vec![slug_of(&first_url), slug_of(&second_url)];
+    want.sort();
+    let mut got = slugs(&user);
+    got.sort();
+    assert_eq!(got, want);
+    assert_eq!(entries(&user.folder()), ["tokens"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tokens_go_under_home_without_an_absolute_xdg_state_home() {
     if skip("tokens_go_under_home_without_an_absolute_xdg_state_home") {
