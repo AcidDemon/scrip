@@ -201,8 +201,13 @@ token of each paste, and deletes the paste with it later. Each instance
 serves a copy with its own address filled in:
 
 ```sh
-curl -o ~/.local/bin/scrip https://paste.example.com/assets/scrip && chmod +x ~/.local/bin/scrip
+curl -fsS --create-dirs -o ~/.local/bin/scrip https://paste.example.com/assets/scrip && chmod +x ~/.local/bin/scrip
 ```
+
+With `-f`, curl saves no error page as the script, and `--create-dirs` makes
+`~/.local/bin` if it is missing. On an instance whose `base_url` starts with
+`http://`, anyone on the way can change the script, so read it before you run
+it. The landing page says so next to the line.
 
 ```sh
 scrip main.rs                                # paste a file, print the URL
@@ -235,7 +240,8 @@ SCRIP_URL=https://paste.example.com scrip main.rs
 It has to have the shape that `tcp_delete_hint` asks of `base_url`. An
 instance whose `base_url` has another shape, or is left at the built-in
 `http://localhost:8080`, serves the script without an address, and then
-`SCRIP_URL` has to be set.
+`SCRIP_URL` has to be set. The landing page shows the install line only for
+a `base_url` of that shape.
 
 `scrip rm` sends the token only to the server in use: the one in
 `SCRIP_URL`, or else the address the instance filled in. Anyone can put your

@@ -670,13 +670,67 @@ async fn a_banned_client_does_not_get_the_client() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_landing_page_shows_the_install_line() {
-    let sv = serve(|_| {}).await;
-    let (st, _, body) = get(sv.port, "/");
-    assert_eq!(st, 200);
-    let page = text(&body);
-    let line = "curl -o ~/.local/bin/scrip https://t.local/assets/scrip &amp;&amp; chmod +x ~/.local/bin/scrip";
-    assert!(page.contains(&format!("data-cmd=\"{line}\"")), "{page}");
-    assert!(!page.contains("| sh"), "a pipe into a shell: {page}");
+    let page = |port: u16| {
+        let (st, _, body) = get(port, "/");
+        assert_eq!(st, 200);
+        text(&body)
+    };
+    let install = |base: &str| {
+        format!("curl -fsS --create-dirs -o ~/.local/bin/scrip {base}/assets/scrip &amp;&amp; chmod +x ~/.local/bin/scrip")
+    };
+    let shown = |base: &str| {
+        format!("<span class=\"k\">curl</span> -fsS --create-dirs -o ~/.local/bin/scrip <span class=\"s\">{base}/assets/scrip</span> &amp;&amp; <span class=\"k\">chmod</span> +x ~/.local/bin/scrip</pre>")
+    };
+    let plain = "<p class=\"note\">Over plain HTTP, anyone on the way can change the script, so read it before you run it.</p>";
+    let usage = "<code>scrip rm &lt;link&gt;</code> deletes the paste.</p>";
+    let hides = "<p class=\"note\">A shell function named <code>scrip</code>, like the one above, hides the client.</p>";
+
+    for (base, over_http) in [
+        ("https://t.local", false),
+        ("https://paste.example.com:8443/p/a_b~c.d-e", false),
+        ("http://paste.example.com:8080", true),
+    ] {
+        let sv = serve(|c| c.base_url = base.into()).await;
+        let page = page(sv.port);
+        assert!(
+            page.contains(&format!("data-cmd=\"{}\"", install(base))),
+            "{base}: {page}"
+        );
+        assert!(page.contains(&shown(base)), "{base}: {page}");
+        assert!(page.contains("data-copy=\"x5\""), "{base}: {page}");
+        assert_eq!(page.contains(plain), over_http, "{base}: {page}");
+        assert!(page.contains(usage), "{base}: {page}");
+        assert!(page.contains(hides), "{base}: {page}");
+        assert!(!page.contains("<!--"), "{base}: a marker is left: {page}");
+        assert!(!page.contains("| sh"), "a pipe into a shell: {page}");
+    }
+
+    // A base_url that could end a shell word reaches no install line. The
+    // lines about the client go with it, and the rest of the page stays.
+    for base in [
+        "https://t.local/it's",
+        "https://t.local/$(touch x)",
+        "http://t.local/a b",
+        "http://[::1]:8080",
+    ] {
+        let sv = serve(|c| c.base_url = base.into()).await;
+        let page = page(sv.port);
+        for gone in [
+            "assets/scrip",
+            "x5",
+            "scrip client",
+            "scrip rm",
+            plain,
+            hides,
+            "<!--",
+        ] {
+            assert!(!page.contains(gone), "{base:?}: {gone:?} in {page}");
+        }
+        assert!(
+            page.contains("Without it, scrip answers after 5 s of silence.</p>\n    </section>"),
+            "{base:?}: {page}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
