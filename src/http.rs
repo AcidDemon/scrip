@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -114,9 +114,11 @@ static BURN_SHELL_PAGE: LazyLock<String> = LazyLock::new(|| {
 });
 
 pub fn router(ctx: Arc<Ctx>) -> Router {
-    // Room for a multipart envelope around a file right at the cap; `create`
-    // holds the paste itself to max_paste_bytes.
-    let max = (ctx.config.max_paste_bytes as usize).saturating_add(ENVELOPE_ALLOWANCE);
+    // `create` reads its own body through `read_body`, which holds it to the
+    // same limit and charges the upload budget; the layer stays for any
+    // route that extracts a body the axum way. Such a route charges
+    // nothing, so a route that takes a paste must use `read_body` too.
+    let max = request_limit(&ctx.config);
     Router::new()
         .route("/", get(landing).post(create))
         .route("/healthz", get(|| async { "" }))
@@ -823,6 +825,64 @@ struct CreateParams {
     burn: Option<String>,
 }
 
+/// The most a request body may hold: room for a multipart envelope around
+/// a file right at the cap. `create` holds the paste itself to
+/// max_paste_bytes.
+fn request_limit(config: &crate::config::Config) -> usize {
+    usize::try_from(config.max_paste_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_add(ENVELOPE_ALLOWANCE)
+}
+
+/// Why `read_body` stopped short.
+enum BodyRead {
+    /// Declared or sent past the request limit.
+    TooLarge,
+    /// The upload budget refused a frame.
+    Busy,
+    /// The body broke off, the client left, or hyper refused it.
+    Failed(String),
+}
+
+/// Reads the body into one buffer, frame by frame. A declared length over
+/// `limit` is refused before the first read. Every frame passes the size
+/// check and then `budget` before it is kept; a declared length is never
+/// charged, only the bytes that arrive.
+async fn read_body(
+    mut body: Body,
+    limit: usize,
+    budget: &mut crate::intake::BudgetGuard,
+) -> Result<Vec<u8>, BodyRead> {
+    use axum::body::HttpBody;
+    if body.size_hint().lower() > limit as u64 {
+        return Err(BodyRead::TooLarge);
+    }
+    let mut data = Vec::new();
+    while let Some(frame) =
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+    {
+        let frame = frame.map_err(|e| BodyRead::Failed(e.to_string()))?;
+        let Ok(chunk) = frame.into_data() else {
+            continue; // trailers carry no paste
+        };
+        if data.len() + chunk.len() > limit {
+            return Err(BodyRead::TooLarge);
+        }
+        if !budget.take(chunk.len()) {
+            return Err(BodyRead::Busy);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+/// Where `inner`, a slice borrowed from `outer`, sits in it.
+fn subslice_range(outer: &[u8], inner: &[u8]) -> std::ops::Range<usize> {
+    let start = (inner.as_ptr() as usize) - (outer.as_ptr() as usize);
+    assert!(start + inner.len() <= outer.len(), "not a subslice");
+    start..start + inner.len()
+}
+
 async fn create(
     State(ctx): State<Arc<Ctx>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -832,23 +892,47 @@ async fn create(
     _gate: PolicyGate,
     Query(params): Query<CreateParams>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     // Ban + rate already ran in PolicyGate, before the body was collected.
     let ip = client_ip(peer.ip(), &headers, &ctx.trusted_proxies);
+    // Holds the bytes of this upload until `store_paste` returns. A 504
+    // from `request_deadline` drops it with the rest of this future.
+    let mut budget = ctx.inflight.guard();
+    let mut body = match read_body(body, request_limit(&ctx.config), &mut budget).await {
+        Ok(b) => b,
+        Err(BodyRead::TooLarge) => {
+            return text(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Failed to buffer the request body: length limit exceeded".into(),
+            )
+        }
+        // No strike toward an auto-ban: the server is full, not abused.
+        Err(BodyRead::Busy) => {
+            crate::intake::warn_budget_full(&ctx);
+            return text(StatusCode::SERVICE_UNAVAILABLE, "busy, try again\n".into());
+        }
+        Err(BodyRead::Failed(e)) => {
+            return text(
+                StatusCode::BAD_REQUEST,
+                format!("Failed to buffer the request body: {e}"),
+            )
+        }
+    };
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .map(|v| v.as_bytes())
         .unwrap_or_default();
-    // `curl -F file=@x`: the paste is the file, not the form around it.
-    let body = if crate::multipart::is_form_data(content_type) {
-        match crate::multipart::parse(content_type, &body) {
-            Ok(part) => body.slice_ref(part.data),
+    // `curl -F file=@x`: the paste is the file, not the form around it. It
+    // is cut out of the same buffer, so the body is never held twice.
+    if crate::multipart::is_form_data(content_type) {
+        let part = match crate::multipart::parse(content_type, &body) {
+            Ok(part) => subslice_range(&body, part.data),
             Err(e) => return text(StatusCode::BAD_REQUEST, format!("{e}\n")),
-        }
-    } else {
-        body
-    };
+        };
+        body.truncate(part.end);
+        body.drain(..part.start);
+    }
     let cap = ctx.config.max_paste_bytes;
     if body.len() as u64 > cap {
         return text(
@@ -881,18 +965,14 @@ async fn create(
             )
         }
     };
-    match store_paste(
-        &ctx,
-        ip,
-        Arc::new(body.to_vec()),
-        PasteOpts {
-            ttl_secs,
-            burn,
-            ..Default::default()
-        },
-    )
-    .await
-    {
+    let opts = PasteOpts {
+        ttl_secs,
+        burn,
+        ..Default::default()
+    };
+    let stored = store_paste(&ctx, ip, Arc::new(body), opts).await;
+    drop(budget);
+    match stored {
         StoreOutcome::Stored {
             slug,
             delete_token,

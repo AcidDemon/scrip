@@ -246,19 +246,20 @@ fn load_smoke() {
         lat[lat.len() * 99 / 100]
     };
     let paste_p99 = p99_of(&paste_latencies);
+    let http_p99 = p99_of(&http_latencies);
+    let rss = rss_mib(sv.pid);
+    eprintln!("load_smoke: paste p99 {paste_p99}ms, http p99 {http_p99}ms, RSS {rss}MiB");
+
     assert!(
         paste_p99 <= t.load_smoke.p99_ms as u128,
         "paste p99 latency {paste_p99}ms exceeds threshold {}ms",
         t.load_smoke.p99_ms
     );
-    let http_p99 = p99_of(&http_latencies);
     assert!(
         http_p99 <= t.load_smoke.p99_ms as u128,
         "http p99 latency {http_p99}ms exceeds threshold {}ms",
         t.load_smoke.p99_ms
     );
-
-    let rss = rss_mib(sv.pid);
     assert!(
         rss <= t.load_smoke.max_rss_mib,
         "RSS {rss}MiB exceeds threshold {}MiB",

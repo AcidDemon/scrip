@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +37,10 @@ pub struct Ctx {
     pub trusted_proxies: Vec<ipnet::IpNet>,
     /// When a missing or bad PROXY protocol header was last logged.
     pub proxy_warned: Mutex<Option<std::time::Instant>>,
+    /// Upload bytes held in memory by both doors, up to `max_inflight_bytes`.
+    pub inflight: Arc<ByteBudget>,
+    /// When a refusal by `inflight` was last logged.
+    pub budget_warned: Mutex<Option<std::time::Instant>>,
 }
 
 impl Ctx {
@@ -52,6 +57,10 @@ impl Ctx {
             per_source: Mutex::new(HashMap::new()),
             violations: ViolationTracker::new(),
             proxy_warned: Mutex::new(None),
+            inflight: Arc::new(ByteBudget::new(
+                usize::try_from(config.max_inflight_bytes).unwrap_or(usize::MAX),
+            )),
+            budget_warned: Mutex::new(None),
             slugs: Box::new(|| random_base36(SLUG_LEN)),
             store,
             config,
@@ -164,6 +173,94 @@ impl Drop for SourceGuard {
     }
 }
 
+/// A count of bytes held against a fixed maximum. A plain atomic rather than
+/// a semaphore: nothing ever waits for room, a step is taken whole or not at
+/// all, and the count can be read as it is.
+pub struct ByteBudget {
+    held: AtomicUsize,
+    max: usize,
+}
+
+impl ByteBudget {
+    pub fn new(max: usize) -> ByteBudget {
+        ByteBudget {
+            held: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Bytes held right now, by every guard together.
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::Acquire)
+    }
+
+    /// A guard that holds nothing yet.
+    pub fn guard(self: &Arc<Self>) -> BudgetGuard {
+        BudgetGuard {
+            budget: self.clone(),
+            taken: 0,
+        }
+    }
+}
+
+/// Bytes one upload holds, taken in steps and all given back on drop.
+pub struct BudgetGuard {
+    budget: Arc<ByteBudget>,
+    taken: usize,
+}
+
+impl BudgetGuard {
+    /// Takes `n` more bytes if the total stays within the maximum. On
+    /// refusal nothing changes.
+    pub fn take(&mut self, n: usize) -> bool {
+        // Written out rather than `fetch_update`, which newer Rust deprecates
+        // in favour of a `try_update` that the MSRV does not have.
+        let held = &self.budget.held;
+        let mut now = held.load(Ordering::Acquire);
+        loop {
+            match now.checked_add(n).filter(|&total| total <= self.budget.max) {
+                None => return false,
+                Some(total) => match held.compare_exchange_weak(
+                    now,
+                    total,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(seen) => now = seen,
+                },
+            }
+        }
+        self.taken += n;
+        true
+    }
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        self.budget.held.fetch_sub(self.taken, Ordering::AcqRel);
+    }
+}
+
+/// Logs a refusal by `Ctx::inflight`, at most once in ten seconds, like the
+/// connection cap in `accept_loop`. The server is full; no source is to blame,
+/// so none is named.
+pub fn warn_budget_full(ctx: &Ctx) {
+    let now = std::time::Instant::now();
+    {
+        let mut last = ctx.budget_warned.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(10)) {
+            return;
+        }
+        *last = Some(now);
+    }
+    tracing::warn!(
+        "upload budget full: uploads in memory already hold close to max_inflight_bytes \
+         ({} bytes), so new uploads get a busy reply until some finish",
+        ctx.config.max_inflight_bytes
+    );
+}
+
 /// Bounds the write-reply-then-drain sequence in `reply_and_close`.
 const REPLY_DEADLINE: Duration = Duration::from_secs(2);
 
@@ -249,6 +346,9 @@ fn delete_token() -> (String, Vec<u8>) {
 
 /// Reply text for both doors when a source is over `max_pastes_per_source`.
 pub const SOURCE_CAPPED_MSG: &str = "scrip: paste limit reached for your network\n";
+
+/// TCP reply when an upload would take `max_inflight_bytes` past its limit.
+pub const BUSY_MSG: &str = "scrip: busy, try again\n";
 
 fn success_reply(base_url: &str, slug: &str, delete_token: &str, tcp_delete_hint: bool) -> String {
     let url = format!("{base_url}/{slug}");
@@ -701,7 +801,8 @@ async fn handle(mut stream: TcpStream, peer: IpAddr, ctx: Arc<Ctx>) {
             peer
         };
 
-    // Policy order: ban, rate, size (inside the read), probe, quota.
+    // Policy order: ban, rate, size and then the upload budget (both inside
+    // the read), probe, quota.
     if ctx.bans.is_banned(ip, now_epoch()) {
         return; // banned sources get silence, not a protocol
     }
@@ -723,11 +824,15 @@ async fn handle(mut stream: TcpStream, peer: IpAddr, ctx: Arc<Ctx>) {
     // The total deadline counts from the accept, header time included.
     let total =
         Duration::from_secs(ctx.config.total_deadline_secs).saturating_sub(started.elapsed());
+    // Holds the bytes of this upload until `store_paste` returns. Every way
+    // out drops it before writing a reply, which may take seconds.
+    let mut budget = ctx.inflight.guard();
     let outcome = match read_paste(
         &mut (&early[..]).chain(&mut stream),
         cap,
         Duration::from_secs(ctx.config.idle_timeout_secs),
         total,
+        &mut |n| budget.take(n),
     )
     .await
     {
@@ -741,8 +846,16 @@ async fn handle(mut stream: TcpStream, peer: IpAddr, ctx: Arc<Ctx>) {
     let (body, ended) = match outcome {
         ReadOutcome::Empty => return,
         ReadOutcome::TooLarge => {
+            drop(budget);
             let msg = format!("scrip: paste too large (max {cap} bytes)\n");
             reply_and_close(&mut stream, msg.as_bytes()).await;
+            return;
+        }
+        // No strike toward an auto-ban: the server is full, not abused.
+        ReadOutcome::Busy => {
+            drop(budget);
+            warn_budget_full(&ctx);
+            reply_and_close(&mut stream, BUSY_MSG.as_bytes()).await;
             return;
         }
         // Scanners send blank lines; treat them like an empty read.
@@ -751,6 +864,7 @@ async fn handle(mut stream: TcpStream, peer: IpAddr, ctx: Arc<Ctx>) {
     };
 
     if let Some(kind) = probe_kind(&body) {
+        drop((body, budget));
         tracing::info!(
             "refused {kind} probe from {}",
             log_source(ctx.config.log_mode(), ip)
@@ -764,7 +878,9 @@ async fn handle(mut stream: TcpStream, peer: IpAddr, ctx: Arc<Ctx>) {
         ended,
         ..Default::default()
     };
-    match store_paste(&ctx, ip, body, opts).await {
+    let stored = store_paste(&ctx, ip, body, opts).await;
+    drop(budget);
+    match stored {
         StoreOutcome::Stored {
             slug, delete_token, ..
         } => {
@@ -787,6 +903,71 @@ async fn handle(mut stream: TcpStream, peer: IpAddr, ctx: Arc<Ctx>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_takes_up_to_exactly_its_max_and_refuses_a_byte_more() {
+        let budget = Arc::new(ByteBudget::new(100));
+        let mut a = budget.guard();
+        assert!(a.take(60));
+        let mut b = budget.guard();
+        assert!(b.take(40), "a step to exactly the max is taken");
+        assert_eq!(budget.held(), 100);
+        assert!(!b.take(1), "one byte more is refused");
+        assert!(!a.take(1));
+        assert_eq!(budget.held(), 100, "a refusal changes nothing");
+        drop(b);
+        assert_eq!(budget.held(), 60);
+        assert!(!a.take(41));
+        assert_eq!(budget.held(), 60, "a refused step is not taken in part");
+        assert!(a.take(40));
+        assert_eq!(budget.held(), 100);
+        drop(a);
+        assert_eq!(budget.held(), 0, "a dropped guard gives back all it took");
+    }
+
+    #[test]
+    fn budget_refuses_a_step_that_would_overflow() {
+        let budget = Arc::new(ByteBudget::new(usize::MAX));
+        let mut a = budget.guard();
+        assert!(a.take(usize::MAX - 1));
+        assert!(!budget.guard().take(2));
+        assert_eq!(budget.held(), usize::MAX - 1);
+        let mut empty = budget.guard();
+        assert!(empty.take(0));
+        drop(empty);
+        drop(a);
+        assert_eq!(budget.held(), 0);
+    }
+
+    #[test]
+    fn budget_holds_across_threads() {
+        let budget = Arc::new(ByteBudget::new(1000));
+        let taken: usize = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let budget = budget.clone();
+                    s.spawn(move || {
+                        let mut g = budget.guard();
+                        let mut n = 0;
+                        for _ in 0..100 {
+                            if g.take(3) {
+                                n += 3;
+                            }
+                        }
+                        // The guard goes back with the count, so it lives
+                        // until every thread has finished.
+                        (n, g)
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let sum = results.iter().map(|(n, _)| n).sum();
+            assert_eq!(budget.held(), sum);
+            sum
+        });
+        assert!(taken <= 1000 && taken > 1000 - 3, "{taken}");
+        assert_eq!(budget.held(), 0);
+    }
 
     #[test]
     fn proxy_header_limit_is_five_seconds_or_the_idle_timeout() {

@@ -33,6 +33,8 @@ impl EndReason {
 pub enum ReadOutcome {
     Complete(Vec<u8>, EndReason),
     TooLarge,
+    /// `charge` refused a read: the server holds too many upload bytes.
+    Busy,
     Empty,
 }
 
@@ -40,11 +42,15 @@ pub enum ReadOutcome {
 /// and which of the three ended the read. Exceeding the size cap aborts. The
 /// total deadline prevents a client from keeping the connection open
 /// indefinitely by sending just before each idle timeout.
+///
+/// Each read is passed to `charge` before its bytes are kept, after the size
+/// check, so an upload over both gets `TooLarge`. A `false` aborts with `Busy`.
 pub async fn read_paste<R: AsyncRead + Unpin>(
     stream: &mut R,
     cap: usize,
     idle: Duration,
     total: Duration,
+    charge: &mut impl FnMut(usize) -> bool,
 ) -> std::io::Result<ReadOutcome> {
     let deadline = Instant::now() + total;
     let mut data = Vec::new();
@@ -60,6 +66,9 @@ pub async fn read_paste<R: AsyncRead + Unpin>(
             Ok(Ok(n)) => {
                 if data.len() + n > cap {
                     return Ok(ReadOutcome::TooLarge);
+                }
+                if !charge(n) {
+                    return Ok(ReadOutcome::Busy);
                 }
                 data.extend_from_slice(&buf[..n]);
             }
@@ -188,7 +197,9 @@ mod tests {
             w.write_all(b"hello world").await.unwrap();
             // dropping w = EOF
         });
-        let out = read_paste(&mut r, 1024, LONG, LONG).await.unwrap();
+        let out = read_paste(&mut r, 1024, LONG, LONG, &mut |_| true)
+            .await
+            .unwrap();
         writer.await.unwrap();
         assert_eq!(
             out,
@@ -200,7 +211,9 @@ mod tests {
     async fn zero_bytes_is_empty() {
         let (w, mut r) = tokio::io::duplex(64);
         drop(w);
-        let out = read_paste(&mut r, 1024, LONG, LONG).await.unwrap();
+        let out = read_paste(&mut r, 1024, LONG, LONG, &mut |_| true)
+            .await
+            .unwrap();
         assert_eq!(out, ReadOutcome::Empty);
     }
 
@@ -210,7 +223,9 @@ mod tests {
         let writer = tokio::spawn(async move {
             let _ = w.write_all(&[7u8; 200]).await;
         });
-        let out = read_paste(&mut r, 100, LONG, LONG).await.unwrap();
+        let out = read_paste(&mut r, 100, LONG, LONG, &mut |_| true)
+            .await
+            .unwrap();
         writer.abort();
         assert_eq!(out, ReadOutcome::TooLarge);
     }
@@ -221,9 +236,65 @@ mod tests {
         let writer = tokio::spawn(async move {
             w.write_all(&[7u8; 100]).await.unwrap();
         });
-        let out = read_paste(&mut r, 100, LONG, LONG).await.unwrap();
+        let out = read_paste(&mut r, 100, LONG, LONG, &mut |_| true)
+            .await
+            .unwrap();
         writer.await.unwrap();
         assert_eq!(out, ReadOutcome::Complete(vec![7u8; 100], EndReason::Eof));
+    }
+
+    /// Every byte kept was charged first, and a refusal ends the read.
+    #[tokio::test]
+    async fn a_refused_charge_is_busy() {
+        let (mut w, mut r) = tokio::io::duplex(16);
+        let writer = tokio::spawn(async move {
+            let _ = w.write_all(&[7u8; 100]).await;
+        });
+        let mut charged = 0;
+        let out = read_paste(&mut r, 1024, LONG, LONG, &mut |n| {
+            if charged + n > 40 {
+                return false;
+            }
+            charged += n;
+            true
+        })
+        .await
+        .unwrap();
+        writer.abort();
+        assert_eq!(out, ReadOutcome::Busy);
+        assert!(charged <= 40, "{charged}");
+
+        let (mut w, mut r) = tokio::io::duplex(16);
+        let writer = tokio::spawn(async move {
+            w.write_all(&[7u8; 100]).await.unwrap();
+        });
+        let mut charged = 0;
+        let out = read_paste(&mut r, 1024, LONG, LONG, &mut |n| {
+            charged += n;
+            true
+        })
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        assert_eq!(out, ReadOutcome::Complete(vec![7u8; 100], EndReason::Eof));
+        assert_eq!(charged, 100, "each byte is charged once");
+    }
+
+    /// An upload over the size cap and the budget is too large, not busy,
+    /// and the read that crosses the cap is never charged.
+    #[tokio::test]
+    async fn the_size_cap_is_checked_before_the_charge() {
+        let (mut w, mut r) = tokio::io::duplex(64);
+        w.write_all(&[7u8; 64]).await.unwrap();
+        let mut asked = Vec::new();
+        let out = read_paste(&mut r, 10, LONG, LONG, &mut |n| {
+            asked.push(n);
+            false
+        })
+        .await
+        .unwrap();
+        assert_eq!(out, ReadOutcome::TooLarge);
+        assert!(asked.is_empty(), "{asked:?}");
     }
 
     #[tokio::test]
@@ -235,9 +306,11 @@ mod tests {
             drop(w);
         });
         let start = std::time::Instant::now();
-        let out = read_paste(&mut r, 1024, Duration::from_millis(200), LONG)
-            .await
-            .unwrap();
+        let out = read_paste(&mut r, 1024, Duration::from_millis(200), LONG, &mut |_| {
+            true
+        })
+        .await
+        .unwrap();
         writer.abort();
         assert_eq!(
             out,
@@ -263,6 +336,7 @@ mod tests {
             100_000,
             Duration::from_millis(200),
             Duration::from_millis(700),
+            &mut |_| true,
         )
         .await
         .unwrap();
@@ -286,7 +360,7 @@ mod tests {
             drop(w);
         });
         let t = Duration::from_millis(200);
-        let out = read_paste(&mut r, 1024, t, t).await.unwrap();
+        let out = read_paste(&mut r, 1024, t, t, &mut |_| true).await.unwrap();
         writer.abort();
         assert_eq!(
             out,
@@ -508,7 +582,7 @@ mod tests {
                     panic!("{out:?}");
                 };
                 assert_eq!(source, Some("203.0.113.7".parse().unwrap()));
-                let got = read_paste(&mut (&rest[..]).chain(&mut r), 20_000, LONG, LONG)
+                let got = read_paste(&mut (&rest[..]).chain(&mut r), 20_000, LONG, LONG, &mut |_| true)
                     .await
                     .unwrap();
                 writer.await.unwrap();
@@ -558,7 +632,7 @@ mod tests {
                         w.write_all(&c).await.unwrap();
                     }
                 });
-                let out = read_paste(&mut r, 20_000, LONG, LONG).await.unwrap();
+                let out = read_paste(&mut r, 20_000, LONG, LONG, &mut |_| true).await.unwrap();
                 writer.await.unwrap();
                 assert_eq!(out, ReadOutcome::Complete(data, EndReason::Eof));
             });
