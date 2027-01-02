@@ -395,6 +395,15 @@ runs that finish together keep both lines. Tokens, links and replies reach
 other programs only through here-documents, and the delete is a curl config
 read from standard input (`-K -`). Every local user can read the arguments of
 a running program, and some shells run `printf` as a program of its own.
+Every run that opens the state folder works in its own folder,
+`run.<host>.<pid>` in the state folder, made with a `mkdir` that fails if the
+name exists and removed on every exit. TMPDIR points into it, so that a shell
+that keeps here-documents in files (mksh, ksh, bash before 5.1) keeps them
+there, and a delete token or a key in one goes with the folder when SIGKILL
+stops the run. A SIGKILL leaves the folder behind; the next run of any kind
+that opens the state folder on the same host removes the folders of that
+host's runs whose process is gone. The host is in the name because several
+hosts can share a home, and a process ID means nothing on another host.
 
 A burn paste is deleted by its first read. GET and POST of `/raw/<slug>`
 both claim it in one SQL statement, so of two readers at the same moment one
@@ -467,16 +476,9 @@ The key is never an argument or in the environment, and scrip writes it to
 no file of its own. A variable that comes in from the environment keeps its
 export flag when the script assigns to it, so the script starts by unsetting
 every variable it uses for a key, a delete token, a slug, a link or a reply.
-Each run works in its own folder, `run.<host>.<pid>` in the state folder,
-made with a `mkdir` that fails if the name exists and removed on every exit.
-TMPDIR points into it, so that a shell that keeps here-documents in files
-(mksh, ksh, bash before 5.1) keeps them there. A run killed with SIGKILL
-leaves its folder behind, and the next `-e`, `-r`, `-p` or `get` on the same
-host removes the folders of that host's runs whose process is gone. The host
-is in the name because several hosts can share a home, and a process ID means
-nothing on another host. The server deletes a burn paste when it is read, so
-unless age decrypts it in full, scrip copies its armour to `kept/<slug>.age`
-in the state folder, mode 600, before the folder goes.
+The server deletes a burn paste when it is read, so unless age decrypts it in
+full, scrip copies its armour to `kept/<slug>.age` in the state folder, mode
+600, before the folder goes.
 
 This origin serves anonymous hostile content, so the viewer is built defensively:
 

@@ -183,13 +183,16 @@ open_state() {
   tokens="$dir/tokens"
   mkdir -p "$dir" || die "cannot create $dir"
   chmod 700 "$dir" || die "cannot make $dir private"
+  open_work
 }
 
 # open_work: make this run's folder, run.HOST.PID in the state folder, with
-# a mkdir that fails on a name that exists. First remove the folders that
-# earlier runs on this host left and whose process is gone: a run killed
-# with SIGKILL cannot remove its own. A home can be shared by several hosts,
-# and a process ID means nothing on another one.
+# a mkdir that fails on a name that exists. Every run that opens the state
+# folder has one, and first removes the folders that earlier runs on this
+# host left and whose process is gone: a run killed with SIGKILL cannot
+# remove its own. A home can be shared by several hosts, and a process ID
+# means nothing on another one. A key or a delete token in a here-document
+# goes with the folder, also after a SIGKILL.
 open_work() {
   host="$(uname -n)" || host=''
   case "$host" in '' | *[!A-Za-z0-9._-]*) host=unknown ;; esac
@@ -204,8 +207,7 @@ open_work() {
   mkdir "$dir/run.$host.$$" || die "cannot create $dir/run.$host.$$"
   work="$dir/run.$host.$$"
   # mksh, ksh and bash before 5.1 keep a here-document in a file in TMPDIR
-  # while its command runs. In here, a key in one goes with this folder, also
-  # after a SIGKILL.
+  # while its command runs.
   TMPDIR="$work"
 }
 
@@ -225,7 +227,6 @@ is_key() {
 # as -e, -r or -p asks, and set data to the armour. What age says about the
 # keys goes to stderr as it is.
 encrypt() {
-  open_work
   if [ -n "$1" ]; then set -- -- "$1"; else set --; fi
   case "$how" in
     e)
@@ -505,7 +506,6 @@ get_paste() {
     *) key='' ;;
   esac
   open_state
-  open_work
   : >"$work/body"
   # A server could send without end. 64 MiB is 128 times the largest paste a
   # scrip server takes by default.
