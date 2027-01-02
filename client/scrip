@@ -76,7 +76,10 @@ scrip: the paste worked, but its delete token was not saved: $unsaved
 EOF
   fi
   if [ -n "$tmp" ]; then rm -f "$tmp"; fi
-  if [ -n "$lockdir" ]; then rmdir "$lockdir" || :; fi
+  if [ -n "$lockdir" ] && rmdir "$lockdir/$$" 2>/dev/null; then
+    rm -f "$lockdir/owner"
+    rmdir "$lockdir" || :
+  fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -123,19 +126,30 @@ well_formed() {
 }
 
 # save SLUG [LINE]: rewrite the token file without the lines whose expiry
-# has passed and without the line of SLUG, then add LINE. mkdir either makes
-# the lock or fails, so two runs that end at once take turns instead of one
-# losing the other's line.
+# has passed and without the line of SLUG, then add LINE. Some mkdirs
+# (uutils 0.10.0) also exit 0 when another run made the lock a moment
+# before, so the run that creates lock/owner under noclobber holds it, and
+# two runs that end at once take turns instead of one losing the other's
+# line.
 save() {
   now="$(date +%s)"
   case "$now" in '' | *[!0-9]*) die 'date +%s did not print the time' ;; esac
   tries=0
-  until mkdir "$dir/lock" 2>/dev/null; do
+  while :; do
+    if mkdir "$dir/lock" 2>/dev/null; then
+      set -C
+      if printf '%s\n' "$$" 2>/dev/null >"$dir/lock/owner"; then
+        set +C
+        break
+      fi
+      set +C
+    fi
     tries="$((tries + 1))"
     [ "$tries" -lt 10 ] ||
-      die "$dir/lock is held by another scrip; remove it if no scrip is running"
+      die "$dir/lock is held by another scrip; remove it with rm -r if no scrip is running"
     sleep 1
   done
+  mkdir "$dir/lock/$$"
   lockdir="$dir/lock"
   kept=''
   if [ -f "$tokens" ]; then
@@ -158,6 +172,9 @@ EOF
   fi
   mv -f "$tmp" "$tokens"
   tmp=''
+  unsaved=''
+  rmdir "$lockdir/$$"
+  rm "$lockdir/owner"
   rmdir "$lockdir"
   lockdir=''
 }
