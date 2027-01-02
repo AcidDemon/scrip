@@ -1,5 +1,6 @@
 /* The color is for the 404 page, which loads no theme, and for the noscript
    form of a burn paste, which sits outside the themed code. */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body { margin: 0; background: #0d1117; color: #c9d1d9; }
 pre { margin: 0; }
 code {
@@ -57,8 +58,6 @@ noscript form { padding: 0 1.25rem 2rem; }
 #facts { opacity: 0.65; display: flex; gap: 0.5rem; align-items: center; }
 #facts .warn { color: #f0883e; }
 .sep { width: 1px; height: 15px; background: currentColor; opacity: 0.25; }
-/* narrow: drop labels, keep icons */
-@media (max-width: 700px) { .lbl { display: none; } #facts .opt { display: none; } }
 #swatch { opacity: 0.65; flex: none; }
 #bar button, #bar a {
   font: inherit;
@@ -138,6 +137,29 @@ body.light #copy.failed { color: #cf222e; border-color: #cf222e; }
 /* `#bar button` sets a display, which beats the browser's own [hidden]
    rule, so a bar control that render hides stayed on the page. */
 #bar [hidden] { display: none; }
+
+/* Phones: one row for the facts, one for the pickers, one for the buttons. */
+@media (max-width: 820px) {
+  #c { padding: 0.75rem 0.5rem 10rem; }
+  #bar { flex-wrap: wrap; gap: 0.4rem 0.5rem; padding: 0.4rem 0.5rem; }
+  #facts { order: -2; flex: 1 0 100%; }
+  #grow, .sep, #swatch { display: none; }
+  /* iOS zooms the page in when a picker under 16px gets the focus. */
+  #bar select {
+    order: -1; flex: 1 1 calc(50% - 0.25rem); min-width: 0; min-height: 2.25rem; font-size: 16px;
+    appearance: none; -webkit-appearance: none; padding: 0 0.5rem;
+    color: inherit; background: none; border: 1px solid; border-radius: 3px; opacity: 0.8;
+  }
+  #langpick[hidden] ~ #themepick { flex-basis: 100%; }
+  #bar button, #bar a { box-sizing: border-box; flex: 1; justify-content: center; min-height: 2.75rem; }
+  /* Icons only, but the copy button swaps its icon for its answer. */
+  .lbl { display: none; }
+  #copy.done .lbl, #copy.failed .lbl { display: inline; }
+}
+/* On a touch screen a tapped button keeps :hover, which would draw it as on. */
+@media (hover: none) { #bar button.off { opacity: 0.35; } }
+/* On paper the bar covers the last lines of every page. */
+@media print { #bar { display: none; } }
 
 /* Terminal colours of a paste with escape sequences, set by view.js from
    assets/ansi.js: the 16 base colours, first for the dark themes, then for
