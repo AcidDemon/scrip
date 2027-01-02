@@ -225,13 +225,27 @@ pub fn serve(
     })
 }
 
+/// Set by `landing` on its page while `web_form` is on.
+#[derive(Clone, Copy)]
+struct FormPage;
+
 /// Adds nosniff and no-referrer to every response. Encrypted paste URLs
 /// contain key material, so they must not be sent in Referer headers.
+///
+/// The landing page with the form gets `same-origin` instead. Under
+/// no-referrer a browser posts the form with `Origin: null`, which `web_form`
+/// refuses. That page's URL holds no key, and `same-origin` sends nothing to
+/// other hosts.
 async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
     let mut res = next.run(req).await;
+    let policy = if res.extensions().get::<FormPage>().is_some() {
+        "same-origin"
+    } else {
+        "no-referrer"
+    };
     let h = res.headers_mut();
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-    h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    h.insert(header::REFERRER_POLICY, policy.parse().unwrap());
     res
 }
 
@@ -518,7 +532,7 @@ async fn landing(State(ctx): State<Arc<Ctx>>) -> Response {
     );
     let page = part(&page, "web-form", c.web_form);
     let page = part(&page, "plain-http", c.base_url.starts_with("http://"));
-    html(
+    let mut res = html(
         StatusCode::OK,
         page.replace("{base_url}", &c.base_url)
             .replace("{host}", base_host(&c.base_url))
@@ -559,7 +573,11 @@ async fn landing(State(ctx): State<Arc<Ctx>>) -> Response {
             )
             .replace("{contact_user}", user)
             .replace("{contact_domain}", domain),
-    )
+    );
+    if c.web_form {
+        res.extensions_mut().insert(FormPage);
+    }
+    res
 }
 
 /// `page` with the part between the markers `<!--name-->` and

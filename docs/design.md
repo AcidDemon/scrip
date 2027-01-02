@@ -397,6 +397,19 @@ are refused with a 403 and a line that names the origin to post from. A client
 outside a browser can send any `Origin` it likes, but it could post to
 `POST /` just as well, so the check costs it nothing and gives it nothing.
 
+A browser posts a form with `Origin: null` when the page that holds the form
+has `Referrer-Policy: no-referrer`, the policy of every other response. So
+while `web_form` is on, the landing page's own response carries
+`Referrer-Policy: same-origin`, as a header and not as a `<meta>` tag, and the
+form post carries the real origin. The browser also sends
+`Referer: <base_url>/` with every request the page makes to scrip, the form
+post, the stylesheet and the script among them, and a proxy in front of scrip
+may log it. It sends nothing to other hosts. The landing page's address holds
+no key. The answer of `POST /form`, the paste pages, `/raw` and every other
+response keep `no-referrer`, and so do the 503 and 504 that the middleware
+sends for `GET /`. With `web_form` off, the landing page keeps `no-referrer`
+too.
+
 An upload names the language of its paste in one of three ways, and the first
 that gives a name wins: `?lang=`, the `X-Filename` header, then the filename of
 the multipart part. `src/lang.rs` holds the names, the picker's list plus
@@ -529,7 +542,9 @@ This origin serves anonymous hostile content, so the viewer is built defensively
   response, since the viewer uses none of them
 - `Referrer-Policy: no-referrer` on every response: under `encrypt_at_rest` the
   URL path is the decryption key, and a default policy would hand it to every
-  host a paste links out to
+  host a paste links out to. The one exception is the landing page while
+  `web_form` is on, which sends `same-origin` so that the browser posts the
+  form with its real `Origin` (see the `POST /form` paragraph above)
 - `X-Content-Type-Options: nosniff` on every response, no exceptions
 - raw responses are always `text/plain; charset=utf-8`
 - the page sends paste text to the highlight worker as a string. It writes

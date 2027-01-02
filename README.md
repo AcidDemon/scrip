@@ -235,6 +235,14 @@ an `Origin` header with the scheme, host and port of `base_url`, or it gets a
 403. A missing `Origin` and `Origin: null` get the 403 too. The check stops
 another site from having a visitor's browser post to your instance.
 
+scrip sends `Referrer-Policy: no-referrer` on its responses, and under that
+policy a browser posts a form with `Origin: null`. So while the form is on,
+the landing page sends `Referrer-Policy: same-origin` instead, and it is the
+only response that does. The browser then sends `Referer: <base_url>/` with
+the requests it makes from that page, to scrip and to no other host, and a
+proxy in front of scrip may write that header to its access log. The landing
+page's address holds no key, and paste pages keep `no-referrer`.
+
 A paste from the form has a delete token like any other, but nobody gets it,
 because the reply is a redirect and the browser would have nowhere to keep
 it. Such a paste stays until it expires, or until the admin removes it with
@@ -551,7 +559,7 @@ lives at `/etc/scrip/scrip.toml` unless `--config` says otherwise.
 | `log_pastes` | `"url"`, `"off"` under encryption | success log detail: `"url"` stored id + size, `"full"` id + size + author IP, `"off"` size only |
 | `encrypt_at_rest` | `false` | seal new pastes with a key derived from their URL |
 | `contact_email` | unset | shown on the landing page for takedowns; unset hides the line |
-| `web_form` | `false` | a paste form on the landing page, which posts to `POST /form`; off, the page has no form and the route answers 404. See [Web form](#web-form) |
+| `web_form` | `false` | a paste form on the landing page, which posts to `POST /form`; off, the page has no form and the route answers 404. On, the landing page sends `Referrer-Policy: same-origin`, so browsers send `Referer: <base_url>/` to scrip with the requests from that page, and a proxy log may record it. See [Web form](#web-form) |
 
 Rate limits and connection caps key on the address for IPv4 and on the /64 for
 IPv6, because a residential IPv6 customer holds 2^64 addresses. IPv6 sources

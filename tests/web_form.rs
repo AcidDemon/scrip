@@ -214,6 +214,174 @@ async fn only_the_origin_of_base_url_may_post() {
     assert_eq!(raw(sv.port, &slug_of(&reply)), b"x");
 }
 
+fn referrer_policy(reply: &Reply) -> &str {
+    reply.1.get("referrer-policy").map_or("", String::as_str)
+}
+
+fn ask(port: u16, method: &str, path: &str, extra: &str) -> Reply {
+    request(
+        port,
+        &format!("{method} {path} HTTP/1.0\r\nHost: t.local\r\n{extra}\r\n"),
+        b"",
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_page_with_the_form_has_same_origin() {
+    // Under no-referrer a browser posts the form with `Origin: null`.
+    let off = serve(|_| {}).await;
+    let page_off = get(off.port, "/");
+    assert_eq!(
+        (page_off.0, referrer_policy(&page_off)),
+        (200, "no-referrer")
+    );
+
+    let sv = serve(|c| {
+        on(c);
+        c.max_paste_bytes = 100;
+    })
+    .await;
+    let page = get(sv.port, "/");
+    let head = ask(sv.port, "HEAD", "/", "");
+    for (method, reply) in [("GET", &page), ("HEAD", &head)] {
+        assert_eq!(
+            (reply.0, referrer_policy(reply)),
+            (200, "same-origin"),
+            "{method} /"
+        );
+    }
+    // A header only: the page holds no <meta> for it, and every other
+    // header is what the page without the form gets.
+    assert!(!String::from_utf8_lossy(&page.2).contains("referrer"));
+    let others = |h: &HashMap<String, String>| {
+        let mut h = without_date(h.clone());
+        h.remove("referrer-policy");
+        h.remove("content-length");
+        h
+    };
+    assert_eq!(others(&page.1), others(&page_off.1));
+
+    let slug = slug_of(&post_form(sv.port, Some(ORIGIN), "text=x"));
+    let burn = slug_of(&post_form(sv.port, Some(ORIGIN), "text=y&burn=1"));
+    sv.ctx
+        .bans
+        .replace(vec![("203.0.113.0/24".parse().unwrap(), None)]);
+    let banned = "X-Forwarded-For: 203.0.113.9\r\n";
+    let text = |n: usize| format!("text={}", "w".repeat(n));
+    let null = post_form(sv.port, Some("null"), &text(1));
+    assert_eq!(null.2, BAD_ORIGIN, "Origin: null is still refused");
+    let replies = [
+        ("POST /", 200, post(sv.port, b"z", "")),
+        ("POST / too large", 413, post(sv.port, &[b'z'; 101], "")),
+        ("PUT /", 405, ask(sv.port, "PUT", "/", "")),
+        ("GET /healthz", 200, get(sv.port, "/healthz")),
+        ("GET /{slug}", 200, get(sv.port, &format!("/{slug}"))),
+        ("GET /{burn}", 200, get(sv.port, &format!("/{burn}"))),
+        (
+            "GET /raw/{slug}",
+            200,
+            get(sv.port, &format!("/raw/{slug}")),
+        ),
+        (
+            "POST /raw/{burn}",
+            200,
+            ask(sv.port, "POST", &format!("/raw/{burn}"), ""),
+        ),
+        ("GET /nosuch1", 404, get(sv.port, "/nosuch1")),
+        ("GET /a/b/c", 404, get(sv.port, "/a/b/c")),
+        (
+            "DELETE /{slug}",
+            404,
+            ask(
+                sv.port,
+                "DELETE",
+                &format!("/{slug}"),
+                "X-Delete-Token: 00\r\n",
+            ),
+        ),
+        ("GET /form", 404, get(sv.port, "/form")),
+        ("HEAD /form", 404, ask(sv.port, "HEAD", "/form", "")),
+        ("DELETE /form", 400, ask(sv.port, "DELETE", "/form", "")),
+        (
+            "POST /form",
+            303,
+            post_form(sv.port, Some(ORIGIN), &text(1)),
+        ),
+        ("POST /form, Origin: null", 403, null),
+        (
+            "POST /form, no Origin",
+            403,
+            post_form(sv.port, None, &text(1)),
+        ),
+        (
+            "POST /form, banned",
+            403,
+            post_form_to(sv.port, "/form", Some(ORIGIN), &text(1), banned),
+        ),
+        (
+            "POST /form, empty",
+            400,
+            post_form(sv.port, Some(ORIGIN), "text="),
+        ),
+        (
+            "POST /form, bad ttl",
+            400,
+            post_form(sv.port, Some(ORIGIN), "text=w&ttl=x"),
+        ),
+        (
+            "POST /form, too large",
+            413,
+            post_form(sv.port, Some(ORIGIN), &text(101)),
+        ),
+        (
+            "POST /form, over the body limit",
+            413,
+            post_form(sv.port, Some(ORIGIN), &text(5000)),
+        ),
+    ];
+    for (what, st, reply) in &replies {
+        assert_eq!(
+            (reply.0, referrer_policy(reply)),
+            (*st, "no-referrer"),
+            "{what}"
+        );
+    }
+    let hl = format!("/assets/{}/hl.js", *scrip::http::VENDORED_TAG);
+    for (path, st) in [
+        ("/assets/landing.js", 200),
+        ("/assets/landing.css", 200),
+        ("/assets/view.js", 200),
+        ("/assets/view.css", 200),
+        ("/assets/scrip", 200),
+        ("/assets/nope.js", 404),
+        (hl.as_str(), 200),
+    ] {
+        let reply = get(sv.port, path);
+        assert_eq!(
+            (reply.0, referrer_policy(&reply)),
+            (st, "no-referrer"),
+            "GET {path}"
+        );
+    }
+
+    // The 503 that the middleware sends for GET / is not the page.
+    let busy = serve(|c| {
+        on(c);
+        c.max_conns = 1;
+    })
+    .await;
+    let mut held = std::net::TcpStream::connect(("127.0.0.1", busy.port)).unwrap();
+    std::io::Write::write_all(
+        &mut held,
+        b"POST / HTTP/1.0\r\nHost: t.local\r\nContent-Length: 1000\r\n\r\nx",
+    )
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let reply = get(busy.port, "/");
+    assert_eq!((reply.0, referrer_policy(&reply)), (503, "no-referrer"));
+    drop(held);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn banned_and_rate_limited_clients_beat_the_origin_and_size_checks() {
     // Over the route's limit of 3 * 100 + 4096 bytes, and without Origin.
