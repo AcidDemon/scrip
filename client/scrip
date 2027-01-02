@@ -36,6 +36,7 @@ umask 077
 
 nl='
 '
+cr="$(printf '\r')"
 tmp=''
 lockdir=''
 unsaved=''
@@ -519,7 +520,7 @@ EOF
   # plaintext. A link with a key, or -i, prints an encrypted paste or
   # nothing. For -i, that only stops plaintext: anyone who has the public
   # key, the server too, can make armour for it.
-  if ! head -n 1 "$work/body" | grep -qxF -e "$armour"; then
+  if ! head -n 1 "$work/body" | grep -qxF -e "$armour" -e "$armour$cr"; then
     [ -z "$key" ] || die 'this link holds a key, but the paste is not encrypted'
     [ -z "$idents" ] || die '-i names a key file, but the paste is not encrypted'
     cat "$work/body"

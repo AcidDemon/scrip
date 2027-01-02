@@ -444,9 +444,10 @@ request, so a burn paste whose link was cut short in a chat stays on the
 server. A file of `-i` that cannot be read stops it there too. Otherwise it
 fetches `/raw/<slug>` with a curl config on standard input. The config caps
 the body at 64 MiB. Before 8.4.0, curl applies that cap only when the server
-sends the size first, as scrip does. A body whose first line is not exactly
-`-----BEGIN AGE ENCRYPTED FILE-----` byte for byte is printed as it is,
-without age, if the link holds no key and there is no `-i`. Otherwise scrip
+sends the size first, as scrip does. A body whose first line is not
+`-----BEGIN AGE ENCRYPTED FILE-----` followed by `\n`, by `\r\n`, or by the
+end of the body is printed as it is, without age, if the link holds no key
+and there is no `-i`. Otherwise scrip
 prints nothing and stops. A server that never saw the key cannot make armour
 that decrypts with it, but it can send plaintext, which the reader would take
 for the encrypted paste. For `-i`, this only stops plaintext: age does not
