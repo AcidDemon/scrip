@@ -114,6 +114,28 @@ holds the paste's expiry in Unix seconds, and the read that deletes a burn
 paste also sends `X-Scrip-Burn: 1`. `X-Scrip-Lang` names the language the
 uploader gave, if any.
 
+`/raw/<slug>` takes two query options to cut a long paste on the server:
+`https://paste.example.com/raw/<slug>?lines=120-180` returns lines 120 to 180,
+inclusive, and `?lines=42` returns just line 42.
+`https://paste.example.com/raw/<slug>?grep=error` keeps the lines containing
+`error`, a case-sensitive fixed string compared byte for byte, not a regular
+expression. Both can be combined: `lines` picks the range first, then `grep`
+keeps the matching lines inside it. Lines count from 1 and end at `\n`; a `\r`
+before it stays part of the line, each line keeps its `\n`, and a last line
+without one goes out without one.
+`lines` takes `N` or `A-B`, decimal digits only, at most 9 per number, no
+spaces or sign, with `A` at least 1 and `B` at least `A`. `grep` takes 1 to 256
+bytes after percent-decoding. Anything else is a 400 with
+`bad lines: use lines=120-180 or lines=42` or
+`bad grep: give 1 to 256 characters to look for`, and `lines` or `grep` given
+twice is a 400. A range past the end stops at the last line, and nothing
+selected is an empty 200. An answer stops at 10,000 lines, adding
+`X-Scrip-Truncated: 1` when more lines were selected. `HEAD` ignores the query,
+and unknown query keys are ignored.
+Burn pastes are read whole: asking for `?lines` or `?grep` on a burn paste
+answers 400 `burn pastes are read whole: drop ?lines and ?grep` and leaves the
+paste unread. A bad query does not consume it either.
+
 Click a line number to link to that line, shift-click a second to select a
 range: the URL becomes `#L7-L9` and opens scrolled there. The bar also carries
 soft wrap, line numbers, raw, download, copy, and seven themes. Keys: `y` copy,

@@ -644,17 +644,188 @@ async fn view(State(ctx): State<Arc<Ctx>>, Path(slug): Path<String>, _gate: Read
     }
 }
 
+const BAD_LINES: &str = "bad lines: use lines=120-180 or lines=42\n";
+const BAD_GREP: &str = "bad grep: give 1 to 256 characters to look for\n";
+const BURN_SLICE: &str = "burn pastes are read whole: drop ?lines and ?grep\n";
+const MAX_RAW_LINES: usize = 10_000;
+const MAX_GREP_BYTES: usize = 256;
+
+#[derive(Default)]
+struct RawQuery {
+    lines: Option<(u64, u64)>,
+    grep: Option<Vec<u8>>,
+}
+
+impl RawQuery {
+    fn slices(&self) -> bool {
+        self.lines.is_some() || self.grep.is_some()
+    }
+}
+
+enum RawQueryError {
+    BadLines,
+    BadGrep,
+}
+
+/// Parses the raw query bytes rather than UTF-8 text, so `grep` keeps any
+/// byte a percent escape names. `+` is a space, as in form encoding.
+fn parse_raw_query(query: Option<&str>) -> Result<RawQuery, RawQueryError> {
+    let mut out = RawQuery::default();
+    let Some(query) = query else {
+        return Ok(out);
+    };
+    let mut seen_lines = false;
+    let mut seen_grep = false;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(key.as_bytes());
+        let value = percent_decode(value.as_bytes());
+        match key.as_slice() {
+            b"lines" => {
+                if seen_lines {
+                    return Err(RawQueryError::BadLines);
+                }
+                seen_lines = true;
+                out.lines = Some(parse_lines(&value).ok_or(RawQueryError::BadLines)?);
+            }
+            b"grep" => {
+                if seen_grep {
+                    return Err(RawQueryError::BadGrep);
+                }
+                seen_grep = true;
+                if value.is_empty() || value.len() > MAX_GREP_BYTES {
+                    return Err(RawQueryError::BadGrep);
+                }
+                out.grep = Some(value);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn percent_decode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        match input[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < input.len() => {
+                if let (Some(hi), Some(lo)) = (hex_digit(input[i + 1]), hex_digit(input[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `N` or `A-B`, digits only, at most 9 per number, 1 <= A <= B.
+fn parse_lines(raw: &[u8]) -> Option<(u64, u64)> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (first, last) = match raw.iter().position(|&b| b == b'-') {
+        Some(pos) => {
+            let right = &raw[pos + 1..];
+            if right.contains(&b'-') {
+                return None;
+            }
+            (&raw[..pos], right)
+        }
+        None => (raw, raw),
+    };
+    let first = parse_line_number(first)?;
+    let last = parse_line_number(last)?;
+    if first == 0 || last < first {
+        return None;
+    }
+    Some((first, last))
+}
+
+fn parse_line_number(raw: &[u8]) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 9 || !raw.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(raw.iter().fold(0u64, |n, &b| n * 10 + u64::from(b - b'0')))
+}
+
+/// Keeps the requested line range, then grep matches inside it. Stops at
+/// the cap and sets the truncation flag only when another match follows.
+fn cut_lines(body: &[u8], query: &RawQuery) -> (Vec<u8>, bool) {
+    let (first, last) = query.lines.unwrap_or((1, u64::MAX));
+    let grep = query.grep.as_deref();
+    let mut out = Vec::new();
+    let mut selected = 0usize;
+    let mut truncated = false;
+    let mut line_no = 0u64;
+    let mut start = 0usize;
+    while start < body.len() {
+        let end = body[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(body.len(), |p| start + p + 1);
+        line_no += 1;
+        if line_no > last {
+            break;
+        }
+        let line = &body[start..end];
+        if line_no >= first && grep.is_none_or(|needle| contains_bytes(line, needle)) {
+            if selected == MAX_RAW_LINES {
+                truncated = true;
+                break;
+            }
+            out.extend_from_slice(line);
+            selected += 1;
+        }
+        start = end;
+    }
+    (out, truncated)
+}
+
+fn contains_bytes(line: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    line.windows(needle.len()).any(|window| window == needle)
+}
+
 /// `ended` other than EOF adds `X-Scrip-Incomplete` with the timer that
 /// ended the upload; the viewer shows a notice for it. A GET or POST passes
 /// the row's expiry for `X-Scrip-Expires`, in Unix seconds, `burned` on the
-/// read that consumed a burn paste adds `X-Scrip-Burn: 1`, and the row's
-/// language adds `X-Scrip-Lang`. HEAD passes none of them.
+/// read that consumed a burn paste adds `X-Scrip-Burn: 1`, the row's language
+/// adds `X-Scrip-Lang`, and `truncated` adds `X-Scrip-Truncated: 1` for a
+/// slice over the cap. HEAD passes none of them.
 fn raw_response(
     body: Vec<u8>,
     ended: EndReason,
     expires_at: Option<i64>,
     burned: bool,
     lang: Option<&'static str>,
+    truncated: bool,
 ) -> Response {
     let mut b = Response::builder()
         .status(StatusCode::OK)
@@ -674,6 +845,9 @@ fn raw_response(
     if let Some(l) = lang {
         b = b.header("x-scrip-lang", l);
     }
+    if truncated {
+        b = b.header("x-scrip-truncated", "1");
+    }
     b.body(Body::from(body)).unwrap()
 }
 
@@ -682,6 +856,7 @@ async fn raw(
     Path(slug): Path<String>,
     method: axum::http::Method,
     _gate: ReadGate,
+    uri: axum::http::Uri,
 ) -> Response {
     if !valid_slug(&slug) {
         return text(StatusCode::NOT_FOUND, "not found\n".into());
@@ -695,30 +870,61 @@ async fn raw(
         let st = ctx.store.clone();
         let id = db_slug(&slug);
         return match tokio::task::spawn_blocking(move || st.burn_status(&id)).await {
-            Ok(Ok(Some(_))) => raw_response(Vec::new(), EndReason::Eof, None, false, None),
+            Ok(Ok(Some(_))) => raw_response(Vec::new(), EndReason::Eof, None, false, None, false),
             Ok(Ok(None)) => text(StatusCode::NOT_FOUND, "not found\n".into()),
             _ => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
         };
     }
-    // Burn rows first: an atomic claim that only ever succeeds once. Normal
-    // rows fall through to the plain read below.
-    let st = ctx.store.clone();
-    let id = db_slug(&slug);
-    match tokio::task::spawn_blocking(move || st.claim_burn_stored(&id)).await {
-        Ok(Ok(Some(p))) => {
-            return match unsealed(&slug, p.body) {
-                Some(plain) => raw_response(plain, p.ended, Some(p.expires_at), true, p.lang),
-                None => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
-            }
+    // ReadGate already ran; a malformed query must not outrank the ban and
+    // rate checks, and HEAD above ignores the query altogether.
+    let query = match parse_raw_query(uri.query()) {
+        Ok(q) => q,
+        Err(RawQueryError::BadLines) => return text(StatusCode::BAD_REQUEST, BAD_LINES.into()),
+        Err(RawQueryError::BadGrep) => return text(StatusCode::BAD_REQUEST, BAD_GREP.into()),
+    };
+    let slice = query.slices();
+    if slice {
+        // Burn pastes are whole-or-nothing: check before the atomic claim so
+        // a slice query (or a database error here) never consumes one.
+        let st = ctx.store.clone();
+        let id = db_slug(&slug);
+        match tokio::task::spawn_blocking(move || st.burn_status(&id)).await {
+            Ok(Ok(Some(true))) => return text(StatusCode::BAD_REQUEST, BURN_SLICE.into()),
+            Ok(Ok(_)) => {}
+            _ => return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
         }
-        Ok(Ok(None)) => {}
-        _ => return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
+    }
+    // Burn rows first: an atomic claim that only ever succeeds once. Normal
+    // rows fall through to the plain read below. A slice has already checked
+    // burn_status and never claims.
+    if !slice {
+        let st = ctx.store.clone();
+        let id = db_slug(&slug);
+        match tokio::task::spawn_blocking(move || st.claim_burn_stored(&id)).await {
+            Ok(Ok(Some(p))) => {
+                return match unsealed(&slug, p.body) {
+                    Some(plain) => {
+                        raw_response(plain, p.ended, Some(p.expires_at), true, p.lang, false)
+                    }
+                    None => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
+                }
+            }
+            Ok(Ok(None)) => {}
+            _ => return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
+        }
     }
     let st = ctx.store.clone();
     let id = db_slug(&slug);
     match tokio::task::spawn_blocking(move || st.get_stored(&id)).await {
         Ok(Ok(Some(p))) => match unsealed(&slug, p.body) {
-            Some(plain) => raw_response(plain, p.ended, Some(p.expires_at), false, p.lang),
+            Some(plain) => {
+                let (body, truncated) = if slice {
+                    cut_lines(&plain, &query)
+                } else {
+                    (plain, false)
+                };
+                raw_response(body, p.ended, Some(p.expires_at), false, p.lang, truncated)
+            }
             None => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
         },
         Ok(Ok(None)) => text(StatusCode::NOT_FOUND, "not found\n".into()),
@@ -1194,6 +1400,37 @@ mod tests {
         assert_eq!(parse_ttl("banana"), None);
         assert_eq!(parse_ttl("1e3"), None);
         assert_eq!(parse_ttl("9223372036854775807d"), None); // would overflow
+    }
+
+    mod line_range_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn valid_ranges_parse_to_themselves(a in 1u64..1_000_000_000, b in 1u64..1_000_000_000) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                let range = format!("{lo}-{hi}");
+                prop_assert_eq!(parse_lines(range.as_bytes()), Some((lo, hi)));
+            }
+
+            #[test]
+            fn line_parser_never_panics(input in prop::collection::vec(any::<u8>(), 0..64)) {
+                let _ = parse_lines(&input);
+            }
+
+            #[test]
+            fn raw_query_parser_never_panics(input in prop::collection::vec(any::<char>(), 0..64)) {
+                let query: String = input.into_iter().collect();
+                let _ = parse_raw_query(Some(&query));
+            }
+        }
+
+        #[test]
+        fn short_percent_escapes_do_not_panic() {
+            assert!(parse_raw_query(Some("grep=%4")).is_ok());
+            assert!(parse_raw_query(Some("grep=%")).is_ok());
+        }
     }
 
     #[test]
