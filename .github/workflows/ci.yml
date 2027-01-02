@@ -26,6 +26,15 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # The client tests of encrypted pastes skip without age, and the runner
+      # image has none. The notice puts the version on the run's page.
+      - name: Install age
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
+          version="$(age --version)"
+          age-keygen --version
+          echo "::notice title=age for the client tests::$version"
       - run: cargo test --locked
       - run: |
           ls tests/js/*.test.js

@@ -195,9 +195,10 @@ the optional port takes digits, and the path takes letters, digits, `.`, `-`,
 
 ## Command line client
 
-scrip also serves a client: a POSIX shell script that needs only curl. It
-pastes, keeps the delete token of each paste, and deletes the paste with it
-later. Each instance serves a copy with its own address filled in:
+scrip also serves a client: a POSIX shell script that needs curl, and age for
+[encrypted pastes](#end-to-end-encrypted-pastes). It pastes, keeps the delete
+token of each paste, and deletes the paste with it later. Each instance
+serves a copy with its own address filled in:
 
 ```sh
 curl -o ~/.local/bin/scrip https://paste.example.com/assets/scrip && chmod +x ~/.local/bin/scrip
@@ -240,6 +241,80 @@ first on the `PATH` runs. On the server host, install the client under
 another name or run the admin commands by their full path. A shell function
 named `scrip`, like the netcat alias under [Paste](#paste), hides the client
 too.
+
+## End-to-end encrypted pastes
+
+`scrip -e` encrypts a paste with [age](https://age-encryption.org) before it
+leaves the machine, and `scrip get` prints a paste, decrypted:
+
+```sh
+scrip -e notes.txt            # encrypt, paste, print the link with the key
+scrip -e -b -t 10m notes.txt  # -b and -t work with -e
+scrip get < link.txt          # read the link on standard input, print the paste
+```
+
+For each paste, `-e` makes a new key with `age-keygen`, encrypts the paste to
+it in the ASCII armour of age and pastes the armour. The link it prints ends
+in `#` and the key, as in `https://paste.example.com/abcd1234#AGE-SECRET-KEY-1…`.
+Browsers and curl do not send the part after `#` to the server, so the server
+stores the armour and never sees the key. Anyone who has the whole link can
+read the paste. Links end up in chat logs, tickets, browser history and its
+sync, and link previews. The operator of the server cannot read the paste,
+and cannot tell what it holds apart from its size.
+
+The operator cannot moderate an encrypted paste either, and cannot judge an
+abuse report about one without the whole link, so a report has to carry the
+link with its key. The install line under
+[Command line client](#command-line-client) fetches the client from the
+same server, and a copy from an operator you distrust could send them the
+key. Your pastes stay unreadable to the operator as long as your copy of the
+client did not come from such an operator, or you checked it against this
+repository.
+
+`scrip get` takes a link to the viewer or to `/raw/`, with or without the
+key, or a bare slug on the server of `SCRIP_URL`. A full link names its own
+server, and `SCRIP_URL` plays no part. Without a key, a paste that is not in
+armour is printed as it is, so `scrip get` reads plain pastes too, and an
+encrypted paste is an error. A link with a key prints only an encrypted
+paste. If the server sends anything else, or the key is cut short or
+damaged, `scrip get` prints nothing and says so. It checks the key before it
+asks the server, so a burn paste is still there when you try again with the
+whole link. `scrip get` refuses a paste larger than 64 MiB, which is 128
+times the default `max_paste_bytes`.
+
+If someone tampered with the armour, `scrip get` can print the first part of
+the paste before it fails. That part is genuine, but the rest is missing, so
+check the exit status, and do not pipe a paste straight into a shell.
+
+`-e` needs `age` and `age-keygen`, and `scrip get` of an encrypted paste needs
+`age`. Both come in the `age` package of apt, brew, pacman and nix. The rest
+of the client works without them. age 1.4 and newer make post-quantum keys,
+and a paste made with one needs age 1.3 or newer to read. With an older age,
+`scrip get` says so and shows what `age --version` prints.
+
+The armour makes a paste a little more than a third larger, so with the
+default `max_paste_bytes` of 512 KiB the largest encrypted paste is about
+376 KiB.
+
+A link given as an argument ends up in the shell history, and while the
+command runs, every user of the machine can see it in the process list.
+Without an argument, `scrip get` reads the link from standard input, which
+keeps it out of both. scrip itself hands the key to age on standard input
+only, and keeps it out of the environment of the programs it starts. A shell
+trace still prints the key to stderr: `sh -x scrip …` does, and so does an
+exported `SHELLOPTS=xtrace` under bash. `sh -a scrip …`, or an exported
+`SHELLOPTS=allexport` under bash, passes the key, the delete tokens and the
+links to every program scrip starts.
+
+`scrip get` of a burn paste consumes it, like any other read. If the paste
+then cannot be decrypted, with a wrong key or without age for example, scrip
+keeps the armour next to the token file, in `kept/<slug>.age`
+(`~/.local/state/scrip/kept/` by default) with mode 600, and says so on
+stderr. `age -d` with the right key reads it from there. scrip also keeps the
+armour when `head` or a pager closes the pipe while age is still writing.
+With a paste that fits in the pipe, usually 64 KiB on Linux, age has written
+all of it by then, so the paste is gone even if `head` or the pager showed
+only part of it.
 
 ## Encryption at rest
 
