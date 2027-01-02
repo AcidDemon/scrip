@@ -294,7 +294,12 @@ impl User {
 
     /// `script` with sh, in a clean environment.
     fn command(&self, script: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new("sh");
+        self.shell_command("sh", script, args)
+    }
+
+    /// `script` with another shell, in a clean environment.
+    fn shell_command(&self, shell: &str, script: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(shell);
         cmd.arg(script).args(args);
         self.setup(&mut cmd);
         cmd
@@ -572,6 +577,16 @@ fn which(tool: &str, path: &OsString) -> Option<PathBuf> {
         .find(|p| {
             std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
+}
+
+/// The shells the tests can run the script with: sh, and oksh and mksh when
+/// they are on the PATH.
+fn shells() -> Vec<&'static str> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    ["sh", "oksh", "mksh"]
+        .into_iter()
+        .filter(|shell| which(shell, &path).is_some())
+        .collect()
 }
 
 /// A server on 127.0.0.1 that gives every request the same answer, for
@@ -2934,6 +2949,203 @@ async fn a_get_killed_while_age_writes_leaves_the_key_in_no_file() {
     assert_eq!(entries(&user.folder()), ["tokens"]);
     let found = files_holding(user.dir.path(), key.as_bytes());
     assert!(found.is_empty(), "the key is in {found:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_run_that_opens_the_state_folder_sets_tmpdir_in_its_run_folder() {
+    if skip("every_run_that_opens_the_state_folder_sets_tmpdir_in_its_run_folder") {
+        return;
+    }
+    let sv = server().await;
+    for shell in shells() {
+        let mut user = User::new(sv.port);
+        // In the environment, so that it stays exported when the script
+        // points TMPDIR into its run folder.
+        let tmp = user.dir.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let log = user.dir.path().join("tmpdir.log");
+        let shims = user.dir.path().join("shims");
+        std::fs::create_dir(&shims).unwrap();
+        let real = which("curl", &user.path).expect("curl on the PATH");
+        let shim = shims.join("curl");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$TMPDIR\" >>'{}'\nexec '{}' \"$@\"\n",
+                log.display(),
+                real.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, Permissions::from_mode(0o755)).unwrap();
+        let mut path = OsString::from(&shims);
+        path.push(":");
+        path.push(&user.path);
+        user.path = path;
+
+        let run = |args: &[&str], input: &[u8]| -> (u32, Output) {
+            let mut cmd = user.shell_command(shell, Path::new(SCRIPT_PATH), args);
+            cmd.env("TMPDIR", &tmp);
+            let mut child = cmd.spawn().unwrap();
+            let pid = child.id();
+            let _ = child.stdin.take().unwrap().write_all(input);
+            (pid, finish(child))
+        };
+        let mut curls = 0;
+        let mut check = |pid: u32, what: &str| {
+            curls += 1;
+            let want = user.folder().join(format!("run.{}.{}", host(), pid));
+            let logged = std::fs::read_to_string(&log).unwrap();
+            let seen: Vec<&str> = logged.lines().collect();
+            assert_eq!(
+                seen.len(),
+                curls,
+                "{shell} {what}: curl ran {} times: {logged:?}",
+                seen.len()
+            );
+            assert_eq!(
+                seen.last().copied(),
+                Some(want.to_str().unwrap()),
+                "{shell} {what}: {logged:?}"
+            );
+            let left = entries(&user.folder());
+            assert!(
+                left.iter().all(|n| !n.starts_with("run.")),
+                "{shell} {what}: {left:?}"
+            );
+            assert!(
+                entries(&tmp).is_empty(),
+                "{shell} {what}: TMPDIR has {:?}",
+                entries(&tmp)
+            );
+        };
+
+        let (pid, o) = run(&[], b"one\n");
+        let first = printed_url(&o);
+        check(pid, "plain paste");
+
+        let (pid, o) = run(&["-b", "-t", "1h"], b"two\n");
+        let second = printed_url(&o);
+        check(pid, "paste with -b -t 1h");
+
+        let link = local(&first, sv.port);
+        let (pid, o) = run(&["rm", &link], b"");
+        assert!(o.status.success(), "{shell} rm: {o:?}");
+        check(pid, "rm");
+        assert_eq!(slugs(&user), [slug_of(&second)], "{shell}");
+    }
+}
+
+/// A token left in TMPDIR by a SIGKILL under oksh stays in that run's folder
+/// in the state folder, and the next run removes the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paste_killed_with_sigkill_under_oksh_leaves_no_token_outside_the_state_folder() {
+    if skip_for(
+        "a_paste_killed_with_sigkill_under_oksh_leaves_no_token_outside_the_state_folder",
+        missing_tool().or_else(|| missing(&[("oksh", &["-c", "exit 0"])])),
+    ) {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    // oksh keeps a here-document in a file in TMPDIR. save keeps this line,
+    // so the here-document that rewrites the token file holds TOKEN.
+    let seeded = format!("old {TOKEN} {}\n", now() + 3600);
+    user.seed(&seeded);
+    let tmp = user.dir.path().join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    // A cat shim stops when its output is a regular file, as save rewrites
+    // the token file, and records its pid. Otherwise it runs the real cat.
+    let pid_file = user.dir.path().join("cat.pid");
+    let shims = user.dir.path().join("shims");
+    std::fs::create_dir(&shims).unwrap();
+    let real = which("cat", &user.path).expect("cat on the PATH");
+    let shim = shims.join("cat");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nif [ -f /dev/stdout ]; then\n  printf '%s\\n' \"$$\" >'{}'\n  exec sleep 60\nfi\nexec '{}' \"$@\"\n",
+            pid_file.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, Permissions::from_mode(0o755)).unwrap();
+    let mut path = OsString::from(&shims);
+    path.push(":");
+    path.push(&user.path);
+    user.path = path;
+
+    let mut cmd = user.shell_command("oksh", Path::new(SCRIPT_PATH), &[]);
+    cmd.env("TMPDIR", &tmp);
+    let mut run = cmd.spawn().unwrap();
+    let run_pid = run.id();
+    let _ = run.stdin.take().unwrap().write_all(b"plain\n");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut cat_pid = None;
+    loop {
+        if let Ok(s) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = s.trim().parse::<u32>() {
+                cat_pid = Some(pid);
+                break;
+            }
+        }
+        if run.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = run.kill();
+    let _ = run.wait();
+    if let Some(pid) = cat_pid {
+        let killed = Command::new("sh")
+            .args(["-c", &format!("kill -KILL {pid}")])
+            .status()
+            .unwrap();
+        assert!(killed.success(), "could not kill the cat shim");
+    }
+    assert!(cat_pid.is_some(), "the cat shim never started");
+
+    let run_dir = run_folder(&user, run_pid);
+    let tmp_files = entries(&tmp);
+    let tmp_tokens = files_holding(&tmp, TOKEN.as_bytes());
+    assert!(
+        tmp_files.is_empty() && tmp_tokens.is_empty(),
+        "TMPDIR has {tmp_files:?}, with TOKEN in {tmp_tokens:?}"
+    );
+    let found = files_holding(user.dir.path(), TOKEN.as_bytes());
+    assert!(
+        found.contains(&user.tokens()),
+        "TOKEN is not in {}: {found:?}",
+        user.tokens().display()
+    );
+    assert!(
+        found.iter().any(|p| p.starts_with(&run_dir)),
+        "TOKEN is not under {}: {found:?}",
+        run_dir.display()
+    );
+    assert_eq!(
+        found.len(),
+        2,
+        "TOKEN is in files other than tokens and run.<pid>: {found:?}"
+    );
+
+    // The script's message says to remove the lock. The shim has done its
+    // work, so the next plain paste runs the real cat, removes the dead run's
+    // folder and leaves TOKEN only in tokens.
+    std::fs::remove_file(&shim).unwrap();
+    let lock = user.folder().join("lock");
+    assert!(lock.exists(), "the killed run left no lock");
+    std::fs::remove_dir_all(&lock).unwrap();
+    let o = user.run(&[], b"after\n");
+    printed_url(&o);
+    assert!(!run_dir.exists(), "run.<pid> was left behind");
+    assert_eq!(
+        files_holding(user.dir.path(), TOKEN.as_bytes()),
+        vec![user.tokens()],
+        "TOKEN is in other files after the next paste"
+    );
 }
 
 /// Runs `get` with `link` on standard input, reads one byte of the paste and
