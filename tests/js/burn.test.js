@@ -11,6 +11,9 @@ const IDLE =
   "connection, so it may be incomplete. With netcat, -N or -q1 closes it.";
 const READ_ALREADY =
   "paste not found. It may have expired or been deleted, or it was already read.";
+const CUT =
+  "the paste was deleted on the server when you opened it, but its " +
+  "text did not arrive. A reload shows nothing.";
 const NOW = 1798761600; // 2027-01-01T00:00:00Z
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -181,10 +184,11 @@ test("the script hides the bar until the paste is shown", async () => {
   assert.equal(gone.elements.bar.hidden, true, "after a 404");
 });
 
-test("a burn read whose body breaks off shows no notice and keeps the bar hidden", async () => {
+test("a burn read whose body breaks off says the paste is gone, with no notice and the bar hidden", async () => {
   const page = await openBurn({ bodyFails: true });
   await clickRead(page);
-  assert.equal(page.elements.c.textContent, loadErrorText());
+  assert.equal(page.elements.c.textContent, CUT);
+  assert.notEqual(page.elements.c.textContent, loadErrorText(), "not the text for an unreachable server");
   const note = page.elements.incomplete;
   assert.equal(note === undefined || note.hidden, true, "no notice is shown");
   assert.doesNotMatch(note ? note.textContent : "", /Copy or download it now/);

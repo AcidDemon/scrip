@@ -131,7 +131,8 @@ async function openPaste({
         label.textContent = "copy";
         elements[id].appendChild(label);
       }
-      if (id === "burnread") elements[id].hidden = true;
+      // Hidden in the page the server sends, as view.html and burn.html have them.
+      if (id === "burnread" || id === "incomplete") elements[id].hidden = true;
     }
     return elements[id];
   };

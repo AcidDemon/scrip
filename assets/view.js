@@ -553,6 +553,10 @@
   // X-Scrip-Burn: 1 comes with the read that deleted a burn paste.
   var BURNED = "This paste was deleted on the server when you opened it. " +
     "Copy or download it now. A reload shows nothing.";
+  // The server deletes a burn paste as it sends the headers, so a body that
+  // breaks off after them cannot be fetched again.
+  var BURN_CUT = "the paste was deleted on the server when you opened it, but its " +
+    "text did not arrive. A reload shows nothing.";
 
   // One notice above the paste, with a line for each that applies.
   function showNotices(burned, incomplete) {
@@ -673,7 +677,9 @@
         wireAnchors();
         if (c.querySelector(".line")) { selectLines(parseHash(), true); }
       })
-      .catch(function (e) { c.textContent = lib.loadErrorText(Number(e && e.message), burn); });
+      .catch(function (e) {
+        c.textContent = burned ? BURN_CUT : lib.loadErrorText(Number(e && e.message), burn);
+      });
   }
 
   if (burn) {
