@@ -315,8 +315,9 @@ GET  /raw/<slug>    text/plain; charset=utf-8, plus X-Scrip-Expires with the
                     expiry in Unix seconds, X-Scrip-Burn: 1 on the read that
                     deletes a burn paste, X-Scrip-Incomplete: idle or
                     deadline when a timeout ended the TCP upload, and
-                    X-Scrip-Lang with the language the uploader named; HEAD
-                    sends none of them
+                    X-Scrip-Lang with the language the uploader named, and
+                    X-Scrip-Truncated: 1 when a slice hit the 10,000-line cap;
+                    HEAD sends none of them
 POST /raw/<slug>    the same as GET; the button of a burn paste sends it
 POST /              body is the paste, or the file of a multipart/form-data
                     upload. ?lang=, else X-Filename, else the filename of
@@ -338,6 +339,19 @@ Slug path parameters are checked against `^[a-z0-9]{1,16}$`, or exactly the
 26-character encryption token, before anything touches the store. Everything
 else is a 404. The stored id of an encrypted row is 64 hex characters, longer
 than either, so ciphertext can never be addressed by its id from a URL.
+
+`/raw/<slug>` accepts `?lines=N` or `?lines=A-B` and `?grep=<fixed string>`.
+`lines` is decimal digits only, at most 9 per number, no spaces or sign, and
+selects lines counted from 1 with both ends included; `grep` is a
+case-sensitive byte comparison after percent-decoding, 1 to 256 bytes. Lines
+end at LF; a CR before it stays part of the line, and a line keeps its LF,
+or its last line has none. With both, the range is applied first and grep
+keeps the matching lines inside it. A bad value is a 400 with a fixed text
+and a repeated key is a 400; unknown keys are ignored. `HEAD` ignores the
+query. The answer is capped at 10,000 lines and sets `X-Scrip-Truncated: 1`
+when another line matched. Nothing selected is an empty 200. The cut follows
+`unsealed`, so a token-length slug is sliced after decryption. The query is
+parsed after `ReadGate`, so the gate still answers before a malformed query.
 
 A `POST /` whose `Content-Type` is `multipart/form-data`, in any letter case,
 is what `curl -F file=@x` sends, and scrip stores the data of its one part. The
@@ -399,7 +413,11 @@ a running program, and some shells run `printf` as a program of its own.
 A burn paste is deleted by its first read. GET and POST of `/raw/<slug>`
 both claim it in one SQL statement, so of two readers at the same moment one
 gets the paste with `X-Scrip-Burn: 1` and the other a 404. HEAD only says
-whether it exists. `GET /<slug>` of a burn paste reads nothing: it serves a
+whether it exists. A slice query does not touch a burn paste: when `?lines` or
+`?grep` is present and `burn_status` says the row is a burn paste, the answer
+is 400 `burn pastes are read whole: drop ?lines and ?grep` before
+`claim_burn_stored`, and a bad query is a 400 too, so neither consumes it.
+`GET /<slug>` of a burn paste reads nothing: it serves a
 second copy of the shell, built once, with `data-burn` on the body and, in
 place of `loading…`, the warning, a button that view.js shows and a
 `<noscript>` form that posts to `/raw/<slug>`. The slug, checked like every

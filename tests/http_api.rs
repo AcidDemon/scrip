@@ -1631,16 +1631,27 @@ async fn the_ansi_parser_is_served_before_the_viewer_and_ban_gated() {
     assert_eq!(st, 200, "an unbanned client still gets it");
 }
 
+fn raw_query_req(
+    port: u16,
+    method: &str,
+    slug: &str,
+    query: &str,
+) -> (u16, std::collections::HashMap<String, String>, Vec<u8>) {
+    request(
+        port,
+        &format!(
+            "{method} /raw/{slug}{query} HTTP/1.0\r\nHost: t.local\r\nContent-Length: 0\r\n\r\n"
+        ),
+        b"",
+    )
+}
+
 fn raw_req(
     port: u16,
     method: &str,
     slug: &str,
 ) -> (u16, std::collections::HashMap<String, String>, Vec<u8>) {
-    request(
-        port,
-        &format!("{method} /raw/{slug} HTTP/1.0\r\nHost: t.local\r\nContent-Length: 0\r\n\r\n"),
-        b"",
-    )
+    raw_query_req(port, method, slug, "")
 }
 
 /// Only the TCP door stores a timeout, so the rows are written straight to
@@ -2307,4 +2318,201 @@ async fn the_filename_is_not_stored_or_sent_back() {
         );
     }
     assert!(files.iter().any(|f| f.ends_with("t.db-wal")), "{files:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_slices_lines_and_greps_the_stored_bytes() {
+    let sv = serve(|_| {}).await;
+    let (_, _, body) = post(sv.port, b"one\r\ntwo\nthree\r\nfour\nfive\n", "");
+    let slug = slug_of(&body);
+    let raw = |query: &str| {
+        let (st, h, body) = get(sv.port, &format!("/raw/{slug}{query}"));
+        assert_eq!(st, 200, "{query}");
+        (h, body)
+    };
+
+    let (h, body) = raw("?lines=2-4");
+    assert_eq!(body, b"two\nthree\r\nfour\n");
+    assert_eq!(h["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(h["cache-control"], "no-store");
+    assert!(h.contains_key("x-scrip-expires"));
+    assert!(!h.contains_key("x-scrip-truncated"));
+    assert_eq!(raw("?lines=3").1, b"three\r\n");
+    assert_eq!(raw("?lines=4-99").1, b"four\nfive\n");
+    assert_eq!(raw("?lines=10-20").1, b"");
+    assert_eq!(raw("?grep=three").1, b"three\r\n");
+    assert_eq!(raw("?grep=missing").1, b"");
+    assert_eq!(raw("?grep=THREE").1, b"");
+    assert_eq!(raw("?lines=2-3&grep=three").1, b"three\r\n");
+    assert_eq!(raw("?lines=1-2&grep=three").1, b"");
+    // A trailing newline does not start an extra empty line.
+    assert_eq!(raw("?lines=6-7").1, b"");
+    // Unknown keys are ignored as on POST /.
+    assert_eq!(raw("?foo=bar").1, b"one\r\ntwo\nthree\r\nfour\nfive\n");
+    // A last line without a newline goes out without one.
+    let (_, _, body) = post(sv.port, b"first\nsecond", "");
+    let slug = slug_of(&body);
+    let (st, _, body) = get(sv.port, &format!("/raw/{slug}?lines=2"));
+    assert_eq!(st, 200);
+    assert_eq!(body, b"second");
+    let (st, _, body) = get(sv.port, &format!("/raw/{slug}?lines=1-2"));
+    assert_eq!(st, 200);
+    assert_eq!(body, b"first\nsecond");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_slice_cap_is_10000_lines() {
+    let sv = serve(|_| {}).await;
+    let (_, _, body) = post(sv.port, "x\n".repeat(10_001).as_bytes(), "");
+    let slug = slug_of(&body);
+    for query in ["?lines=1-10001", "?grep=x"] {
+        let (st, h, raw) = get(sv.port, &format!("/raw/{slug}{query}"));
+        assert_eq!(st, 200, "{query}");
+        assert_eq!(h["x-scrip-truncated"], "1", "{query}");
+        assert_eq!(raw, "x\n".repeat(10_000).as_bytes(), "{query}");
+    }
+
+    let (_, _, body) = post(sv.port, "x\n".repeat(10_000).as_bytes(), "");
+    let slug = slug_of(&body);
+    for query in ["?lines=1-10000", "?grep=x"] {
+        let (st, h, raw) = get(sv.port, &format!("/raw/{slug}{query}"));
+        assert_eq!(st, 200, "{query}");
+        assert!(!h.contains_key("x-scrip-truncated"), "{query}: {h:?}");
+        assert_eq!(raw, "x\n".repeat(10_000).as_bytes(), "{query}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_bad_query_values_are_400() {
+    let sv = serve(|_| {}).await;
+    let (_, _, body) = post(sv.port, b"one\ntwo\n", "");
+    let slug = slug_of(&body);
+    let bad_lines = "bad lines: use lines=120-180 or lines=42\n";
+    for query in [
+        "?lines=0",
+        "?lines=5-3",
+        "?lines=1-2,5-6",
+        "?lines=-5",
+        "?lines=+5",
+        "?lines=%205",
+        "?lines=1234567890",
+        "?lines=",
+        "?lines=1-2&lines=5-6",
+    ] {
+        let (st, _, body) = get(sv.port, &format!("/raw/{slug}{query}"));
+        assert_eq!(st, 400, "{query}");
+        assert_eq!(String::from_utf8_lossy(&body), bad_lines, "{query}");
+    }
+    let bad_grep = "bad grep: give 1 to 256 characters to look for\n";
+    let too_long = "a".repeat(257);
+    for query in ["?grep=".to_string(), format!("?grep={too_long}")] {
+        let (st, _, body) = get(sv.port, &format!("/raw/{slug}{query}"));
+        assert_eq!(st, 400, "{query}");
+        assert_eq!(String::from_utf8_lossy(&body), bad_grep, "{query}");
+    }
+    let (st, _, _) = get(sv.port, &format!("/raw/{slug}?grep={}", "a".repeat(256)));
+    assert_eq!(st, 200, "a 256-byte grep is accepted");
+    let (st, _, _) = get(sv.port, &format!("/raw/{slug}?lines=999999999"));
+    assert_eq!(st, 200, "9 digits per number are accepted");
+    let (st, _, _) = get(sv.port, &format!("/raw/{slug}?foo=1&foo=2"));
+    assert_eq!(st, 400, "a repeated unknown key is a 400");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_grep_decodes_bytes_and_plus() {
+    let sv = serve(|_| {}).await;
+    let (_, _, body) = post(sv.port, b"a\xffb\na b\n", "");
+    let slug = slug_of(&body);
+    let (st, _, raw) = get(sv.port, &format!("/raw/{slug}?grep=%FF"));
+    assert_eq!(st, 200);
+    assert_eq!(raw, b"a\xffb\n");
+    let (st, _, raw) = get(sv.port, &format!("/raw/{slug}?grep=a+b"));
+    assert_eq!(st, 200);
+    assert_eq!(raw, b"a b\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_query_waits_for_the_read_gate() {
+    let sv = serve(|_| {}).await;
+    sv.ctx.bans.insert("127.0.0.1/32".parse().unwrap(), None);
+    let (st, _, _) = get(sv.port, "/raw/zzzzzzzz?lines=1-2&lines=3-4");
+    assert_eq!(st, 403);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn head_ignores_every_raw_query() {
+    let sv = serve(|_| {}).await;
+    let (_, _, body) = post(sv.port, b"one\ntwo\n", "");
+    let slug = slug_of(&body);
+    for query in ["?lines=1", "?lines=0", "?lines=1&lines=2", "?grep=one"] {
+        let (st, h, raw) = head(sv.port, &format!("/raw/{slug}{query}"));
+        assert_eq!(st, 200, "{query}");
+        assert!(!h.contains_key("x-scrip-expires"), "{query}: {h:?}");
+        assert!(raw.is_empty(), "{query}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn burn_paste_refuses_slices_without_consuming() {
+    let sv = serve(|_| {}).await;
+    let (_, _, body) = post_path(sv.port, "/?burn=1", b"one\ntwo\n");
+    let slug = slug_of(&body);
+    let burn = "burn pastes are read whole: drop ?lines and ?grep\n";
+    for method in ["GET", "POST"] {
+        let (st, h, body) = raw_query_req(sv.port, method, &slug, "?lines=1-2");
+        assert_eq!(st, 400, "{method}");
+        assert_eq!(String::from_utf8_lossy(&body), burn, "{method}");
+        assert!(!h.contains_key("x-scrip-burn"), "{method}: {h:?}");
+    }
+    let (st, _, body) = get(sv.port, &format!("/raw/{slug}?lines=0"));
+    assert_eq!(st, 400);
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "bad lines: use lines=120-180 or lines=42\n"
+    );
+    let (st, _, body) = get(sv.port, &format!("/raw/{slug}?grep=one"));
+    assert_eq!(st, 400);
+    assert_eq!(String::from_utf8_lossy(&body), burn);
+    let (st, h, raw) = get(sv.port, &format!("/raw/{slug}"));
+    assert_eq!(st, 200);
+    assert_eq!(h["x-scrip-burn"], "1");
+    assert_eq!(raw, b"one\ntwo\n");
+    let (st, _, _) = get(sv.port, &format!("/raw/{slug}"));
+    assert_eq!(st, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn encrypted_at_rest_raw_slice_cuts_after_unsealing() {
+    let sv = serve(|c| c.encrypt_at_rest = true).await;
+    let (st, _, body) = post(sv.port, b"alpha\nbeta\ngamma\n", "");
+    assert_eq!(st, 200);
+    let token = slug_of(&body);
+    assert_eq!(token.len(), 26);
+    let (st, _, raw) = get(sv.port, &format!("/raw/{token}?lines=2-3"));
+    assert_eq!(st, 200);
+    assert_eq!(raw, b"beta\ngamma\n");
+    let (st, _, raw) = get(sv.port, &format!("/raw/{token}?grep=beta"));
+    assert_eq!(st, 200);
+    assert_eq!(raw, b"beta\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_slice_keeps_the_incomplete_header() {
+    let sv = serve(|_| {}).await;
+    sv.ctx
+        .store
+        .insert_paste_opts(NewPaste {
+            slug: "idlepast",
+            body: b"one\ntwo\n",
+            source_ip: "::1",
+            created_at: 1,
+            expires_at: far(),
+            ended: EndReason::IdleTimeout,
+            ..Default::default()
+        })
+        .unwrap();
+    let (st, h, raw) = get(sv.port, "/raw/idlepast?lines=2");
+    assert_eq!(st, 200);
+    assert_eq!(h["x-scrip-incomplete"], "idle");
+    assert_eq!(raw, b"two\n");
 }
