@@ -48,6 +48,14 @@
       if (typeof name !== "string" || !/^[a-z0-9]{1,12}$/.test(name)) return "txt";
       return Object.prototype.hasOwnProperty.call(EXT, name) ? EXT[name] : "txt";
     },
+    // The language a job asks for: the reader's ?lang= in the link, else
+    // the one the uploader named (X-Scrip-Lang), else null, and the worker
+    // guesses. Either name goes to the worker as it came.
+    startLang: function (link, hint) {
+      if (typeof link === "string" && link !== "") return link;
+      if (typeof hint === "string" && hint !== "") return hint;
+      return null;
+    },
     // What the picker shows for the classes of #c: of its language- classes,
     // the last one the picker offers, else plain. A short name from the link
     // comes first and the grammar's own name after it, as in
@@ -884,6 +892,7 @@
         if (!r.ok) throw new Error(r.status);
         burned = r.headers.get("X-Scrip-Burn") === "1";
         incomplete = r.headers.get("X-Scrip-Incomplete");
+        lang = lib.startLang(params.get("lang"), r.headers.get("X-Scrip-Lang"));
         // A paste that this read deleted has no time left to show.
         expiry = burned ? "" : lib.expiresIn(r.headers.get("X-Scrip-Expires"),
           lib.serverNow(r.headers.get("Date"), Date.now()));

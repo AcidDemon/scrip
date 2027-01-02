@@ -371,7 +371,10 @@ the whole name is `Makefile`. A filename over 255 bytes, not UTF-8, or with a
 control character, U+2028 or U+2029 anywhere gives nothing. No filename is an
 error, and none is stored, logged or sent back. The row keeps only the name,
 and both read paths look it up in the list again, so `X-Scrip-Lang` carries a
-listed name or nothing. The TCP door reads no hint.
+listed name or nothing. The TCP door reads no hint. The viewer sends the
+worker the reader's `?lang=`, else the stored name, else nothing, and then the
+worker guesses. The picker shows the last `language-` class on the paste that
+it offers, so `?lang=js` shows javascript.
 
 `client/scrip`, the command line client, is a POSIX `sh` script that needs
 curl, and age for encrypted pastes. It is compiled in and served at

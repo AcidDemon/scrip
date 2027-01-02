@@ -97,9 +97,11 @@ put any line in front of it, or upload it with curl as above.
 
 ## Read
 
-`https://paste.example.com/<slug>` is the viewer. Language detection is
-automatic and looks at the first 4 KiB of the paste; the picker in the status
-bar overrides it, as does `?lang=rust`.
+`https://paste.example.com/<slug>` is the viewer. It highlights the paste in
+the language that `?lang=rust` in the link names, else in the one the
+uploader named (see [Per-paste options](#per-paste-options)), else in the one
+it detects from the first 4 KiB of the paste. The picker in the status bar
+changes it.
 Logs are the exception: `?lang=log` covers journalctl, syslog and the usual
 bracketed-level formats, but it never wins detection on its own, because a log
 grammar matches a little of almost any text.
@@ -188,6 +190,8 @@ sends. Each language's usual extension works, such as `.rs`, `.py`, `.sh`,
 `.yml` or `.h`, and so does a file named `Makefile`; the table is in
 `src/lang.rs`. A name it does not know, such as `notes.txt`, gives no language
 and is not an error. The server keeps only the language, never the filename.
+The viewer highlights the paste in that language unless its link has a `?lang=`
+of its own, and the picker can still change it.
 
 Every curl paste answers with an `X-Delete-Token` header, and presenting that
 token deletes the paste:
