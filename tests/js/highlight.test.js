@@ -223,12 +223,12 @@ test("a worker that is ready late gets the 150 ms from then on; plain rows do no
   assert.equal(slow.elements.c.innerHTML, lineMarkup(RUST));
 });
 
-test("the classes are the ones highlight.js left, and the picker reads the first", async () => {
+test("the classes are the ones highlight.js left, and the picker shows the last one it offers", async () => {
   // link, answer, classes before the answer, classes after it, picker
   const cases = [
     ["?lang=toml", { named: true, lang: "ini" }, "language-toml hljs", "language-toml hljs language-ini", "toml"],
     ["?lang=rust", { named: true, lang: "rust" }, "language-rust hljs", "language-rust hljs", "rust"],
-    ["?lang=js", { named: true, lang: "javascript" }, "hljs", "language-js hljs language-javascript", "plain"],
+    ["?lang=js", { named: true, lang: "javascript" }, "hljs", "language-js hljs language-javascript", "javascript"],
     ["", { named: false, lang: "rust" }, "hljs", "hljs language-rust", "rust"],
     ["?lang=nosuch", { named: false, lang: "python" }, "hljs", "hljs language-python", "python"],
     ['?lang=x%22%3E%3Cimg', { named: false, lang: "python" }, "hljs", "hljs language-python", "python"],

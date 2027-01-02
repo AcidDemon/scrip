@@ -48,6 +48,18 @@
       if (typeof name !== "string" || !/^[a-z0-9]{1,12}$/.test(name)) return "txt";
       return Object.prototype.hasOwnProperty.call(EXT, name) ? EXT[name] : "txt";
     },
+    // What the picker shows for the classes of #c: of its language- classes,
+    // the last one the picker offers, else plain. A short name from the link
+    // comes first and the grammar's own name after it, as in
+    // "language-js hljs language-javascript".
+    pickerLang: function (className) {
+      var names = String(className).split(/\s+/);
+      for (var i = names.length - 1; i >= 0; i--) {
+        var m = /^language-(.+)$/.exec(names[i]);
+        if (m && LANGS_REST.indexOf(m[1]) >= 0) return m[1];
+      }
+      return "plain";
+    },
     // The text without carriage returns. The HTML parser turns a "\r" into a
     // line break when the page writes markup, adding rows that are not lines
     // of the paste.
@@ -684,9 +696,8 @@
   // Rows in the paste's own colours go at once: copy promises to show in
   // plain text what it copied.
   function highlight(lines, fromColour) {
-    var offered = LANGS_REST.indexOf(lang) >= 0;
-    setClass(offered ? "language-" + lang + " hljs" : "hljs");
-    langPick.value = offered ? lang : "plain";
+    setClass(LANGS_REST.indexOf(lang) >= 0 ? "language-" + lang + " hljs" : "hljs");
+    langPick.value = lib.pickerLang(c.className);
     job = { id: ++jobCount, text: lib.pageText(shown), lang: lang || null, lines: lines };
     if (fromColour) drawPlain();
     startWorker();
@@ -748,7 +759,7 @@
     if (a.lang === null) {
       // Nothing detected.
       setClass("hljs");
-      langPick.value = "plain";
+      langPick.value = lib.pickerLang(c.className);
       drawPlain();
       endJob();
       return;
@@ -772,9 +783,7 @@
     setClass(a.named === true && job.lang
       ? "language-" + job.lang + " hljs" + (a.lang === job.lang ? "" : " language-" + a.lang)
       : "hljs language-" + a.lang);
-    var m = /language-(\S+)/.exec(c.className);
-    var detected = m ? m[1] : "plain";
-    langPick.value = LANGS.indexOf(detected) >= 0 ? detected : "plain";
+    langPick.value = lib.pickerLang(c.className);
     endJob();
     rowsShown();
   }
@@ -836,7 +845,7 @@
       langPick.hidden = false;
       if (lang === "plain") {
         c.className = "hljs"; // theme colours, no tokenizer pass
-        langPick.value = "plain";
+        langPick.value = lib.pickerLang(c.className);
         plainLines(lines);
       } else {
         toWorker = true;
