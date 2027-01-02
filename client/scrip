@@ -379,8 +379,6 @@ EOF
 # quotes LINK, since it may hold the key.
 get_paste() {
   case "$1" in *"$nl"*) die 'not a paste link or slug' ;; esac
-  key="${1#*#}"
-  if [ "$key" = "$1" ] || ! is_key "$key"; then key=''; fi
   bare="${1%%[?#]*}"
   bare="${bare%/}"
   slug="${bare##*/}"
@@ -396,6 +394,16 @@ get_paste() {
     */*) die 'not a paste link or slug' ;;
     *) pick_server ;;
   esac
+  # A fragment that starts like a key claims one. If it is not a whole key,
+  # scrip stops before the request, so a burn paste stays on the server.
+  key="${1#*#}"
+  if [ "$key" = "$1" ]; then key=''; fi
+  case "$key" in
+    [Aa][Gg][Ee]-[Ss][Ee][Cc][Rr][Ee][Tt]-[Kk][Ee][Yy]-*)
+      is_key "$key" || die 'the key in this link is cut short or damaged'
+      ;;
+    *) key='' ;;
+  esac
   open_state
   open_work
   : >"$work/body"
@@ -407,7 +415,10 @@ max-filesize = 67108864
 EOF
   )" || die "the request to $server failed"
   [ "$code" = 200 ] || refuse "$code" "$(head -n 1 "$work/body" | tr -cd '\040-\176')"
+  # A server cannot make armour for a key it never saw, but it can send
+  # plaintext. A link with a key prints an encrypted paste or nothing.
   if ! head -n 1 "$work/body" | grep -qxF -e "$armour"; then
+    [ -z "$key" ] || die 'this link holds a key, but the paste is not encrypted'
     cat "$work/body"
     return
   fi

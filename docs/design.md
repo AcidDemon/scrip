@@ -394,15 +394,21 @@ new key with `age-keygen`, gets its recipient from `age-keygen -y`, encrypts
 to it in ASCII armour and pastes the armour like any other paste. The link it
 prints carries the secret key after `#`, which browsers and curl keep to
 themselves, so the server stores ciphertext and never sees the key.
-`scrip get` cuts the fragment off first, checks the rest of the link against
-the `SCRIP_URL` pattern and the slug pattern above, and fetches `/raw/<slug>`
-with a curl config on standard input. The config caps the body at 64 MiB.
-Before 8.4.0, curl applies that cap only when the server sends the size
-first, as scrip does. `scrip get` prints a body whose first line is not
-exactly `-----BEGIN AGE ENCRYPTED FILE-----` byte for byte, without age.
-Otherwise it takes the fragment as a key only in the exact shape that
-`age-keygen` writes, hands it to `age -d -i -` on standard input, and age
-writes the plaintext straight to stdout. If a signal stops age, most often
+`scrip get` cuts the fragment off first and checks the rest of the link
+against the `SCRIP_URL` pattern and the slug pattern above. A fragment that
+starts with `AGE-SECRET-KEY-` in any letter case claims a key. If it is not a
+key in the exact shape that `age-keygen` writes, scrip stops before the
+request, so a burn paste whose link was cut short in a chat stays on the
+server. Otherwise it fetches `/raw/<slug>` with a curl config on standard
+input. The config caps the body at 64 MiB. Before 8.4.0, curl applies that
+cap only when the server sends the size first, as scrip does. A body whose
+first line is not exactly `-----BEGIN AGE ENCRYPTED FILE-----` byte for byte
+is printed as it is, without age, if the link holds no key. If it holds one,
+scrip prints nothing and stops. A server that never saw the key cannot make
+armour that decrypts with it, but it can send plaintext, which the reader
+would take for the encrypted paste. Armour needs the key, which goes to
+`age -d -i -` on standard input, and age writes the plaintext straight to
+stdout. If a signal stops age, most often
 SIGPIPE when the reader stops early, scrip exits with age's status and no
 error line, the same way a plain paste ends. The key is never an argument or
 in the environment, and scrip writes it to no file of its own. Each run works
@@ -516,7 +522,7 @@ it.
 | property (proptest) | any chunking reassembles byte-identical, a file without CRLF and its boundary in it leaves a multipart upload byte-identical, slug distribution passes chi-square, the bucket never exceeds burst or goes negative, CIDR containment agrees with a reference implementation, a leading line always disarms the probe check |
 | integration | store against a temp DB: concurrent inserts on the PRIMARY KEY, quota refusal at the boundary, the reaper deleting exactly the expired rows |
 | API contract | the router on an ephemeral port: status codes, content types, CSP and nosniff on every response, the slug gate, 413 on oversize bodies |
-| client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token or key in the arguments of any program, the 64 MiB cap of `get`; with `age` on the PATH, else skipped with a message: encrypted round trips, wrong keys, kept burn pastes, a reader that stops early, a hostile server on `get`, no key in any request, and nothing left behind, also after SIGKILL |
+| client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token or key in the arguments of any program, the 64 MiB cap of `get`, plaintext for a link with a key, damaged keys in links; with `age` on the PATH, else skipped with a message: encrypted round trips, wrong keys, kept burn pastes, a reader that stops early, a hostile server on `get`, no key in any request, and nothing left behind, also after SIGKILL |
 | end-to-end | the release binary as a child process, driven over real sockets, including misbehaving clients, SIGTERM mid-connection, and every startup failure mode |
 | security | traversal and injection slugs, ban enforcement timing, rate limits per /32 and per /64, slowloris, an assertion that paste bytes never reach a `text/html` body, and that opening a burn paste's page never reads it |
 | fuzz | cargo-fuzz over the read loop, slug routing, the TOML loader, duration parsing, X-Forwarded-For, the PROXY protocol parser, and the multipart parser |
