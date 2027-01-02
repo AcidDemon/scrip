@@ -788,6 +788,98 @@ async fn pastes_that_end_at_once_keep_every_line() {
     assert_eq!(entries(&user.folder()), ["tokens"]);
 }
 
+/// A run that receives a trapped signal while its release `rmdir` is running
+/// has saved its token and its lock is gone. Cleanup must not remove the lock
+/// a second run has taken, and must not report the saved token as lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_while_releasing_the_lock_does_not_delete_the_next_lock() {
+    if skip("a_signal_while_releasing_the_lock_does_not_delete_the_next_lock") {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    let real = which("rmdir", &user.path).expect("rmdir on the PATH");
+    let shims = user.dir.path().join("shims");
+    std::fs::create_dir(&shims).unwrap();
+    let flags = user.dir.path().join("flags");
+    std::fs::create_dir(&flags).unwrap();
+    let shim = shims.join("rmdir");
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+real='{}'
+flags='{}'
+case "$1" in */lock) ;; *) exec "$real" "$@" ;; esac
+if [ ! -e "$flags/started" ]; then
+  : > "$flags/started"
+  printf '%s\n' "$PPID" > "$flags/parent"
+  "$real" "$@" || exit $?
+  : > "$flags/removed"
+  i=0
+  while [ ! -d "$1" ] && [ "$i" -lt 200 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  kill -TERM "$PPID" 2>/dev/null
+  exit 0
+fi
+if [ "$PPID" = "$(cat "$flags/parent" 2>/dev/null)" ]; then
+  exec "$real" "$@"
+fi
+i=0
+while [ ! -e "$flags/last" ] && [ "$i" -lt 200 ]; do
+  sleep 0.05
+  i=$((i + 1))
+done
+exec "$real" "$@"
+"#,
+            real.display(),
+            flags.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, Permissions::from_mode(0o755)).unwrap();
+    let mut path = OsString::from(&shims);
+    path.push(":");
+    path.push(&user.path);
+    user.path = path;
+
+    let first = user.spawn(Path::new(SCRIPT_PATH), &[], b"first\n");
+    let removed = flags.join("removed");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !removed.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "run A did not reach the lock release"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let second = user.spawn(Path::new(SCRIPT_PATH), &[], b"second\n");
+    let first = finish(first);
+    std::fs::write(flags.join("last"), b"").unwrap();
+    let second = finish(second);
+
+    let first_out = text(&first.stdout);
+    let first_url = first_out.trim_end();
+    assert!(
+        first_url.starts_with("https://t.local/"),
+        "run A stdout {first_out:?}"
+    );
+    assert!(
+        text(&first.stderr).is_empty(),
+        "run A reported {:?}",
+        text(&first.stderr)
+    );
+    let second_url = printed_url(&second);
+    let mut want = vec![slug_of(first_url), slug_of(&second_url)];
+    want.sort();
+    let mut got = slugs(&user);
+    got.sort();
+    assert_eq!(got, want);
+    assert_eq!(entries(&user.folder()), ["tokens"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tokens_go_under_home_without_an_absolute_xdg_state_home() {
     if skip("tokens_go_under_home_without_an_absolute_xdg_state_home") {
