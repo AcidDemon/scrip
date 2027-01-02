@@ -68,6 +68,12 @@ pub struct Config {
     /// Shown on the landing page for takedowns and abuse. Unset hides the
     /// contact line entirely rather than printing an empty link.
     pub contact_email: Option<String>,
+    /// Goes into the tag of the vendored files' URLs. Changing it moves all of
+    /// them, so no browser keeps a copy it was served before the change.
+    pub asset_epoch: u64,
+    /// Sends `Clear-Site-Data: "cache", "storage"` with every response but a
+    /// vendored file under the current tag.
+    pub clear_site_data: bool,
 }
 
 impl Default for Config {
@@ -111,6 +117,8 @@ impl Default for Config {
             log_pastes: None,
             encrypt_at_rest: false,
             contact_email: None,
+            asset_epoch: 0,
+            clear_site_data: false,
         }
     }
 }
@@ -674,6 +682,25 @@ mod tests {
         assert!(c.tcp_proxy_protocol);
         assert!(c.validate().is_ok());
         assert!(toml::from_str::<Config>("tcp_proxy_protocol = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn asset_epoch_and_clear_site_data_default_off_and_parse() {
+        let c = Config::default();
+        assert_eq!(c.asset_epoch, 0);
+        assert!(!c.clear_site_data);
+        let c: Config = toml::from_str("db_path = \"x.db\"\n").unwrap();
+        assert_eq!(c.asset_epoch, 0);
+        assert!(!c.clear_site_data);
+        let c: Config = toml::from_str("asset_epoch = 3\nclear_site_data = true\n").unwrap();
+        assert_eq!(c.asset_epoch, 3);
+        assert!(c.clear_site_data);
+        assert!(c.validate().is_ok());
+        let c: Config = toml::from_str("asset_epoch = 4294967295\n").unwrap();
+        assert_eq!(c.asset_epoch, u64::from(u32::MAX));
+        assert!(toml::from_str::<Config>("asset_epoch = -1\n").is_err());
+        assert!(toml::from_str::<Config>("asset_epoch = \"1\"\n").is_err());
+        assert!(toml::from_str::<Config>("clear_site_data = \"yes\"\n").is_err());
     }
 
     #[test]

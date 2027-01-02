@@ -5,8 +5,12 @@ use support::{far, get, post, request, serve};
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
+/// The whole line, so a feature dropped from it fails here.
+const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), \
+     publickey-credentials-get=(), publickey-credentials-create=()";
+
 fn vendored(file: &str) -> String {
-    format!("/assets/{}/{file}", *scrip::http::VENDORED_TAG)
+    format!("/assets/{}/{file}", scrip::http::vendored_tag(0))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -43,7 +47,7 @@ async fn headers_are_exact_on_every_route() {
         assert_eq!(h["content-security-policy"], CSP, "CSP on {path}");
         assert_eq!(h["x-frame-options"], "DENY", "x-frame-options on {path}");
         assert_eq!(
-            h["permissions-policy"], "camera=(), microphone=(), geolocation=()",
+            h["permissions-policy"], PERMISSIONS_POLICY,
             "permissions-policy on {path}"
         );
         assert_eq!(h["x-content-type-options"], "nosniff", "nosniff on {path}");
@@ -1116,7 +1120,7 @@ async fn normal_page_is_the_plain_shell() {
     assert_eq!(st, 200);
     let shell = include_str!("../assets/view.html").replace(
         "{vendored}",
-        &format!("/assets/{}", *scrip::http::VENDORED_TAG),
+        &format!("/assets/{}", sv.ctx.pages.vendored_tag),
     );
     assert_eq!(String::from_utf8(page).unwrap(), shell);
 }
@@ -2307,4 +2311,204 @@ async fn the_filename_is_not_stored_or_sent_back() {
         );
     }
     assert!(files.iter().any(|f| f.ends_with("t.db-wal")), "{files:?}");
+}
+
+/// Every `/assets/<tag>/` the page names.
+fn named_tags(page: &str) -> Vec<String> {
+    page.split("/assets/")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('/'))
+        .map(|(tag, _)| tag.to_string())
+        .filter(|tag| !tag.contains(['"', '.', ' ']))
+        .collect()
+}
+
+/// The tag is worked out at start from `asset_epoch` and the files, so a
+/// restart keeps it and a raised epoch moves every vendored address.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_vendored_tag_holds_the_epoch() {
+    let first = serve(|_| {}).await;
+    let again = serve(|_| {}).await;
+    let raised = serve(|c| c.asset_epoch = 1).await;
+    let tag = |sv: &support::TestServer| sv.ctx.pages.vendored_tag.clone();
+    assert_eq!(tag(&first), tag(&again));
+    assert_ne!(tag(&first), tag(&raised));
+    assert_eq!(tag(&first), scrip::http::vendored_tag(0));
+    assert_eq!(tag(&raised), scrip::http::vendored_tag(1));
+    for sv in [&first, &raised] {
+        let t = tag(sv);
+        assert_eq!(t.len(), 16, "{t}");
+        assert!(t.bytes().all(|b| b.is_ascii_hexdigit()), "{t}");
+    }
+
+    for (sv, other) in [(&first, &raised), (&raised, &first)] {
+        let (_, _, body) = post(sv.port, b"hello", "");
+        let (_, _, burn) = post_path(sv.port, "/?burn=1", b"secret");
+        for slug in [slug_of(&body), slug_of(&burn)] {
+            let (st, _, page) = get(sv.port, &format!("/{slug}"));
+            assert_eq!(st, 200);
+            let page = String::from_utf8(page).unwrap();
+            let named = named_tags(&page);
+            assert!(!named.is_empty(), "{page}");
+            assert!(named.iter().all(|t| *t == tag(sv)), "{named:?}");
+        }
+        // Every vendored file answers under its own start's tag, and under
+        // the other one as any unknown tag does.
+        for file in ["hl.js", "nix.js", "theme-nord.css", "hlworker.js"] {
+            let (st, h, _) = get(sv.port, &format!("/assets/{}/{file}", tag(sv)));
+            assert_eq!(st, 200, "{file}");
+            assert_eq!(h["cache-control"], "public, max-age=31536000, immutable");
+            let (st, h, body) = get(sv.port, &format!("/assets/{}/{file}", tag(other)));
+            assert_eq!(st, 404, "{file}");
+            assert_eq!(h["content-type"], "text/plain; charset=utf-8");
+            assert_eq!(body, b"not found\n");
+            assert_eq!(h.get("cache-control"), None, "{file}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clear_site_data_goes_on_every_response_but_a_current_vendored_file() {
+    const VENDORED_FILES: [&str; 10] = [
+        "hl.js",
+        "nix.js",
+        "theme-github-light.css",
+        "theme-github-dark.css",
+        "theme-solarized-light.css",
+        "theme-solarized-dark.css",
+        "theme-nord.css",
+        "theme-catppuccin-latte.css",
+        "theme-catppuccin-mocha.css",
+        "hlworker.js",
+    ];
+    let get_req = |path: &str| format!("GET {path} HTTP/1.0\r\nHost: t.local\r\n\r\n");
+    for on in [true, false] {
+        let sv = serve(|c| {
+            c.clear_site_data = on;
+            c.max_conns = 1;
+        })
+        .await;
+        let (_, _, body) = post(sv.port, b"hello", "");
+        let slug = slug_of(&body);
+        let (_, _, body) = post_path(sv.port, "/?burn=1", b"secret");
+        let burn = slug_of(&body);
+        let tag = sv.ctx.pages.vendored_tag.clone();
+
+        // (request, what it is, status it must get)
+        let mut all: Vec<(String, String, u16)> = [
+            ("/".to_string(), 200),
+            (format!("/{slug}"), 200),
+            (format!("/{burn}"), 200),
+            ("/nosuch1".into(), 404),
+            ("/sw.js".into(), 404),
+            (format!("/raw/{slug}"), 200),
+            (format!("/raw/{burn}"), 200),
+            ("/raw/nosuch1".into(), 404),
+            ("/raw/sw.js".into(), 404),
+            ("/healthz".into(), 200),
+            ("/assets/view.js".into(), 200),
+            ("/assets/scrip".into(), 200),
+            ("/assets/sw.js".into(), 404),
+            (format!("/assets/{tag}/sw.js"), 404),
+            // a second slash: no route has this many parts
+            ("/a/b/c".into(), 404),
+            ("/raw/x/sw.js".into(), 404),
+            ("//sw.js".into(), 404),
+        ]
+        .into_iter()
+        .map(|(path, st)| (get_req(&path), path, st))
+        .collect();
+        for file in VENDORED_FILES {
+            // an old tag, and the tag of another epoch
+            for old in ["0000000000000000".to_string(), scrip::http::vendored_tag(7)] {
+                let path = format!("/assets/{old}/{file}");
+                all.push((get_req(&path), path, 404));
+            }
+        }
+        for (path, body, st) in [("/", "", 400), ("/", "x", 200), ("/raw/nosuch1", "", 404)] {
+            all.push((
+                format!(
+                    "POST {path} HTTP/1.0\r\nHost: t.local\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+                format!("POST {path}"),
+                st,
+            ));
+        }
+        all.push((
+            format!("DELETE /{slug} HTTP/1.0\r\nHost: t.local\r\nX-Delete-Token: no\r\n\r\n"),
+            format!("DELETE /{slug}"),
+            404,
+        ));
+        all.push((
+            "PUT / HTTP/1.0\r\nHost: t.local\r\n\r\n".into(),
+            "PUT /".into(),
+            405,
+        ));
+        let want = on.then_some(r#""cache", "storage""#);
+        for (raw, what, want_st) in &all {
+            let (st, h, _) = request(sv.port, raw, b"");
+            assert_eq!(st, *want_st, "{what}");
+            assert_eq!(
+                h.get("clear-site-data").map(String::as_str),
+                want,
+                "{what} ({st}) with clear_site_data = {on}"
+            );
+        }
+
+        // The one response without it: a vendored file under the current tag.
+        for file in VENDORED_FILES {
+            let path = format!("/assets/{tag}/{file}");
+            let (st, h, _) = get(sv.port, &path);
+            assert_eq!(st, 200, "{path}");
+            assert_eq!(h.get("clear-site-data"), None, "{path}");
+        }
+
+        // The 503 the connection middleware builds carries it too. The 504
+        // is in e2e.rs, as its deadline comes from the environment.
+        let permit = sv.ctx.conn_sem.clone().try_acquire_owned().unwrap();
+        let (st, h, _) = get(sv.port, &format!("/assets/{tag}/hl.js"));
+        assert_eq!(st, 503);
+        assert_eq!(h.get("clear-site-data").map(String::as_str), want);
+        drop(permit);
+    }
+}
+
+/// scrip registers no service worker. One registered during a break-in
+/// answers this origin's pages from the browser itself, past any clean-up
+/// of the server.
+#[test]
+fn no_file_under_assets_mentions_service_workers() {
+    // (file under assets/, why it may): none so far. A vendored upstream
+    // file that ever needs one goes here with its reason.
+    const EXCEPTIONS: &[(&str, &str)] = &[];
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    assert!(files.len() >= 20, "{files:?}");
+    let mut found = Vec::new();
+    for path in files {
+        let name = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let bytes = std::fs::read(&path).unwrap();
+        if bytes.windows(13).any(|w| w == b"serviceWorker")
+            && !EXCEPTIONS.iter().any(|(file, _)| *file == name)
+        {
+            found.push(name);
+        }
+    }
+    assert!(found.is_empty(), "serviceWorker in {found:?}");
 }

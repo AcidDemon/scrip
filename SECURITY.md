@@ -64,3 +64,58 @@ These documented behaviors are out of scope:
 operational notes. Running scrip without a reverse proxy in front, or with one
 whose address is not in `trusted_proxies`, breaks the assumption every
 per-source control rests on.
+
+### After a break-in
+
+Someone who could change files on the server can leave two things behind in
+the browsers that visited while they were in. One is a changed vendored file:
+those are served under `/assets/<tag>/` with a one-year `immutable` cache, and
+a cleaned server computes the same tag, so those browsers never ask for the
+file again. The other is a service worker, which answers this origin's pages
+from the browser itself and never asks the server. scrip registers no service
+worker, so any you find is not ours.
+
+1. Clean the server.
+2. Set `asset_epoch` to a new random number and restart, for example the
+   output of `od -An -N4 -tu4 /dev/urandom`. The tag is a hash of the epoch
+   and the vendored files, so every vendored address moves at once and no
+   browser reuses a copy it got before. Do not raise it by one. The vendored
+   files are public and the old epoch was in the config the intruder could
+   read, so they could work out the tag of the next epoch while they were in
+   and plant changed files under it, cached for a year. A random number is
+   one they could not guess.
+3. Turn on `clear_site_data` for 30 days, so that readers who come back within
+   a month get it. Every response scrip sends then carries
+   `Clear-Site-Data: "cache", "storage"`: pages, `/raw`, `/assets/`, every
+   404, and the busy and timeout answers. The one exception is a vendored file
+   under the new tag, which nobody could know while they were in. An intruder
+   can put a worker's script at any address, and the worker goes only when its
+   update check meets the header. It costs something while it
+   is on: browsers fetch the vendored files again on every page, and a theme a
+   reader picks is forgotten at the next page load. Turn it off after the 30
+   days and restart.
+4. Tell readers that anyone who opened an encrypted link, or typed a
+   passphrase, while the server was not clean should treat that paste as read.
+5. Know what step 3 does about a service worker. We checked on 127.0.0.1 in
+   headless Chromium 152 and Firefox 155 on Linux, with a worker whose script
+   sat at `/sw.js`, `/assets/sw.js` or `/raw/sw.js`, none of which scrip
+   serves:
+   - Chromium drops the worker within seconds of the first page load. The
+     browser fetches either `/favicon.ico` or the worker's own script to check
+     for an update, both get scrip's 404 with the header, and the next page
+     comes from scrip. A page load that was under way when the worker went
+     can hang: it happened with a worker that passed pages through from scrip,
+     and once with a worker that answered from its own cache. The reader's
+     next load worked.
+   - Firefox deletes the worker's registration within seconds of the first
+     page load, when its update check gets the 404 with the header. A worker
+     that answers pages from its own cache keeps answering, in new tabs too,
+     until Firefox is restarted; after that it is gone. A worker that passed
+     pages through from scrip was dropped at once.
+   - Without the header, the 404 alone removed nothing in either browser. The
+     worker kept answering, in Firefox across a restart too.
+   - We could not check Safari, any mobile browser, or a browser with a
+     window.
+
+   A reader whose pages still look wrong after that can clear the site's data
+   in the browser settings, or restart Firefox.

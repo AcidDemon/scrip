@@ -1,8 +1,8 @@
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -41,7 +41,10 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; conn
 /// This one lets the highlight worker load scripts from this origin and
 /// nothing else.
 const WORKER_CSP: &str = "default-src 'none'; script-src 'self'";
-const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=()";
+const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), publickey-credentials-get=(), publickey-credentials-create=()";
+/// Sent with every response while `clear_site_data` is on, see
+/// `security_headers`.
+const CLEAR_SITE_DATA: &str = r#""cache", "storage""#;
 
 const LANDING: &str = include_str!("../assets/index.html");
 const SHELL: &str = include_str!("../assets/view.html");
@@ -64,7 +67,7 @@ pub const ENVELOPE_ALLOWANCE: usize = 4096;
 const JS: &str = "application/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 
-/// Files served immutable under `/assets/<VENDORED_TAG>/`: highlight.js and
+/// Files served immutable under `/assets/<vendored_tag>/`: highlight.js and
 /// its themes, the nix grammar, and the worker that runs highlight.js.
 #[rustfmt::skip]
 const VENDORED: [(&str, &str, &str); 10] = [
@@ -80,13 +83,18 @@ const VENDORED: [(&str, &str, &str); 10] = [
     ("hlworker.js", JS, include_str!("../assets/hlworker.js")),
 ];
 
-/// Hash of every vendored file. Swapping any of them moves all their URLs,
-/// so a browser holding last year's copy under `immutable` never reuses it.
-/// The worker's policy is hashed as well, because a cached worker keeps the
-/// policy it was first served with.
-pub static VENDORED_TAG: LazyLock<String> = LazyLock::new(|| {
+/// Tag of the vendored files' URLs: a hash of `asset_epoch`, of every
+/// vendored file and of the worker's policy. Swapping any file moves all
+/// their URLs, so a browser holding last year's copy under `immutable`
+/// never reuses it. The worker's policy is hashed as well, because a cached
+/// worker keeps the policy it was first served with. Raising the epoch
+/// moves them with the files unchanged: after a break-in, a file changed on
+/// the server may sit in browsers under the current tag, and the cleaned
+/// server would otherwise compute that same tag again.
+pub fn vendored_tag(asset_epoch: u64) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
+    h.update(asset_epoch.to_le_bytes());
     for (_, _, body) in VENDORED {
         // Lengths too, so bytes moving between neighbours still change it.
         h.update((body.len() as u64).to_le_bytes());
@@ -97,24 +105,41 @@ pub static VENDORED_TAG: LazyLock<String> = LazyLock::new(|| {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
-});
+}
 
-static SHELL_PAGE: LazyLock<String> =
-    LazyLock::new(|| SHELL.replace("{vendored}", &format!("/assets/{}", *VENDORED_TAG)));
+/// What `asset_epoch` decides, worked out once at start: the vendored tag
+/// and the shells that name it.
+pub struct Pages {
+    pub vendored_tag: String,
+    shell: Bytes,
+    /// The shell of a burn paste before its one read: `data-burn` on the
+    /// body, and the warning, a button that view.js shows and a noscript
+    /// form in place of `loading…`. view.js fetches nothing on this page
+    /// until the button is clicked. `view` fills in `{slug}`.
+    burn_shell: String,
+}
 
-/// The shell of a burn paste before its one read: `data-burn` on the body,
-/// and the warning, a button that view.js shows and a noscript form in
-/// place of `loading…`. view.js fetches nothing on this page until the
-/// button is clicked. `view` fills in `{slug}`.
-static BURN_SHELL_PAGE: LazyLock<String> = LazyLock::new(|| {
-    let page = SHELL_PAGE
-        .replacen("<body>", "<body data-burn>", 1)
-        .replacen(SHELL_LOADING, BURN_PART.trim_end(), 1);
-    // Without data-burn, view.js would fetch /raw as the page loads and so
-    // delete the paste. Without the burn part, nothing could read it.
-    assert!(page.contains("<body data-burn>") && page.contains(BURN_PART.trim_end()));
-    page
-});
+impl Pages {
+    pub fn new(asset_epoch: u64) -> Pages {
+        let vendored_tag = vendored_tag(asset_epoch);
+        let shell = SHELL.replace("{vendored}", &format!("/assets/{vendored_tag}"));
+        let burn_shell = shell.replacen("<body>", "<body data-burn>", 1).replacen(
+            SHELL_LOADING,
+            BURN_PART.trim_end(),
+            1,
+        );
+        // Without data-burn, view.js would fetch /raw as the page loads and
+        // so delete the paste. Without the burn part, nothing could read it.
+        assert!(
+            burn_shell.contains("<body data-burn>") && burn_shell.contains(BURN_PART.trim_end())
+        );
+        Pages {
+            vendored_tag,
+            shell: Bytes::from(shell),
+            burn_shell,
+        }
+    }
+}
 
 pub fn router(ctx: Arc<Ctx>) -> Router {
     // `create` reads its own body through `read_body`, which holds it to the
@@ -137,7 +162,10 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .layer(middleware::from_fn_with_state(ctx.clone(), conn_permit))
         // Apply headers outside the other middleware so its 503 and 504
         // responses receive them too.
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(
+            ctx.clone(),
+            security_headers,
+        ))
         .with_state(ctx)
 }
 
@@ -216,13 +244,34 @@ pub fn serve(
     })
 }
 
+/// Set by `vendored` on a file it serves under the current tag: the one
+/// response that never carries `Clear-Site-Data`.
+#[derive(Clone, Copy)]
+struct KeepSiteData;
+
 /// Adds nosniff and no-referrer to every response. Encrypted paste URLs
 /// contain key material, so they must not be sent in Referer headers.
-async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
+///
+/// While `clear_site_data` is on, `Clear-Site-Data` asks the browser to
+/// empty this origin's cache and storage, a service worker included. It goes
+/// on every response, because a worker planted in a break-in can have its
+/// script at any address, and its update check has to meet the header there.
+/// A vendored file under the current tag is left out: nobody knew that tag
+/// before the new epoch, so no planted script sits under it. What browsers
+/// do with the header is in "After a break-in" in SECURITY.md.
+async fn security_headers(
+    State(ctx): State<Arc<Ctx>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
     let mut res = next.run(req).await;
+    let keep = res.extensions().get::<KeepSiteData>().is_some();
     let h = res.headers_mut();
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    if ctx.config.clear_site_data && !keep {
+        h.insert("clear-site-data", CLEAR_SITE_DATA.parse().unwrap());
+    }
     res
 }
 
@@ -610,10 +659,15 @@ async fn asset(
 /// like `asset`. Only the current tag answers: serving today's bytes under
 /// another tag would pin them in a browser cache for a year under a URL
 /// that promised different ones.
-async fn vendored(Path((tag, file)): Path<(String, String)>, _gate: BanGate) -> Response {
+async fn vendored(
+    State(ctx): State<Arc<Ctx>>,
+    Path((tag, file)): Path<(String, String)>,
+    _gate: BanGate,
+) -> Response {
     match VENDORED.iter().find(|(name, _, _)| *name == file) {
-        Some((name, mime, body)) if tag == *VENDORED_TAG => {
+        Some((name, mime, body)) if tag == ctx.pages.vendored_tag => {
             let mut res = asset_response(mime, body);
+            res.extensions_mut().insert(KeepSiteData);
             if *name == "hlworker.js" {
                 res.headers_mut().insert(
                     header::CONTENT_SECURITY_POLICY,
@@ -637,8 +691,11 @@ async fn view(State(ctx): State<Arc<Ctx>>, Path(slug): Path<String>, _gate: Read
         // paste just by opening the page, or by a chat link preview. Burn
         // rows get the copy that waits for a click instead. The slug passed
         // valid_slug above, so it is safe in the form's action.
-        Ok(Ok(Some(true))) => html(StatusCode::OK, BURN_SHELL_PAGE.replace("{slug}", &slug)),
-        Ok(Ok(Some(false))) => html(StatusCode::OK, SHELL_PAGE.as_str()),
+        Ok(Ok(Some(true))) => html(
+            StatusCode::OK,
+            ctx.pages.burn_shell.replace("{slug}", &slug),
+        ),
+        Ok(Ok(Some(false))) => html(StatusCode::OK, ctx.pages.shell.clone()),
         Ok(Ok(None)) => html(StatusCode::NOT_FOUND, NOT_FOUND_PAGE),
         _ => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
     }
@@ -1134,7 +1191,8 @@ mod tests {
     /// and only the body's mark and the paste area changed.
     #[test]
     fn burn_shell_is_the_shell_with_two_changes() {
-        let page = BURN_SHELL_PAGE.as_str();
+        let pages = Pages::new(0);
+        let page = pages.burn_shell.as_str();
         assert_eq!(page.matches("<body data-burn>").count(), 1);
         assert_eq!(page.matches(BURN_PART.trim_end()).count(), 1);
         let undone = page.replacen("<body data-burn>", "<body>", 1).replacen(
@@ -1142,7 +1200,7 @@ mod tests {
             SHELL_LOADING,
             1,
         );
-        assert_eq!(undone, *SHELL_PAGE);
+        assert_eq!(undone.as_bytes(), pages.shell);
         // `view` fills in the one placeholder left, in the form's action.
         assert_eq!(page.matches('{').count(), 1, "{page}");
         assert_eq!(page.matches("{slug}").count(), 1, "{page}");

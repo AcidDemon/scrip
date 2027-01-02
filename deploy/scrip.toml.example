@@ -69,3 +69,9 @@ db_path = "/var/lib/scrip/scrip.db"
 # splits it into two halves and joins them in the browser, so it is not
 # sitting in the HTML for a scraper to lift. Unset hides the contact line.
 #contact_email = "abuse@example.com"
+
+# Set to a new random number after a break-in, never the old one plus one.
+# See "After a break-in" in SECURITY.md.
+#asset_epoch = 0
+# On for 30 days after a break-in. See "After a break-in" in SECURITY.md.
+#clear_site_data = false
