@@ -3,6 +3,7 @@ pub mod config;
 pub mod crypto;
 pub mod http;
 pub mod intake;
+pub mod lang;
 pub mod multipart;
 pub mod policy;
 pub mod protocol;

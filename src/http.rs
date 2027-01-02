@@ -646,14 +646,15 @@ async fn view(State(ctx): State<Arc<Ctx>>, Path(slug): Path<String>, _gate: Read
 
 /// `ended` other than EOF adds `X-Scrip-Incomplete` with the timer that
 /// ended the upload; the viewer shows a notice for it. A GET or POST passes
-/// the row's expiry for `X-Scrip-Expires`, in Unix seconds, and `burned` on
-/// the read that consumed a burn paste adds `X-Scrip-Burn: 1`. HEAD passes
-/// neither.
+/// the row's expiry for `X-Scrip-Expires`, in Unix seconds, `burned` on the
+/// read that consumed a burn paste adds `X-Scrip-Burn: 1`, and the row's
+/// language adds `X-Scrip-Lang`. HEAD passes none of them.
 fn raw_response(
     body: Vec<u8>,
     ended: EndReason,
     expires_at: Option<i64>,
     burned: bool,
+    lang: Option<&'static str>,
 ) -> Response {
     let mut b = Response::builder()
         .status(StatusCode::OK)
@@ -669,6 +670,9 @@ fn raw_response(
     }
     if burned {
         b = b.header("x-scrip-burn", "1");
+    }
+    if let Some(l) = lang {
+        b = b.header("x-scrip-lang", l);
     }
     b.body(Body::from(body)).unwrap()
 }
@@ -691,7 +695,7 @@ async fn raw(
         let st = ctx.store.clone();
         let id = db_slug(&slug);
         return match tokio::task::spawn_blocking(move || st.burn_status(&id)).await {
-            Ok(Ok(Some(_))) => raw_response(Vec::new(), EndReason::Eof, None, false),
+            Ok(Ok(Some(_))) => raw_response(Vec::new(), EndReason::Eof, None, false, None),
             Ok(Ok(None)) => text(StatusCode::NOT_FOUND, "not found\n".into()),
             _ => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
         };
@@ -703,7 +707,7 @@ async fn raw(
     match tokio::task::spawn_blocking(move || st.claim_burn_stored(&id)).await {
         Ok(Ok(Some(p))) => {
             return match unsealed(&slug, p.body) {
-                Some(plain) => raw_response(plain, p.ended, Some(p.expires_at), true),
+                Some(plain) => raw_response(plain, p.ended, Some(p.expires_at), true, p.lang),
                 None => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
             }
         }
@@ -714,7 +718,7 @@ async fn raw(
     let id = db_slug(&slug);
     match tokio::task::spawn_blocking(move || st.get_stored(&id)).await {
         Ok(Ok(Some(p))) => match unsealed(&slug, p.body) {
-            Some(plain) => raw_response(plain, p.ended, Some(p.expires_at), false),
+            Some(plain) => raw_response(plain, p.ended, Some(p.expires_at), false, p.lang),
             None => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
         },
         Ok(Ok(None)) => text(StatusCode::NOT_FOUND, "not found\n".into()),
@@ -845,13 +849,14 @@ fn parse_ttl(s: &str) -> Option<i64> {
         .or_else(|| crate::cli_util::parse_duration_secs(s).ok())
 }
 
-/// Per-paste options on the HTTP door. Unknown query keys are ignored, so
-/// keys meant for other routes (?lang) cannot break a paste; known keys
-/// with bad values are 400s.
+/// Per-paste options on the HTTP door. Unknown query keys are ignored, so a
+/// key meant for another route cannot break a paste; known keys with bad
+/// values are 400s.
 #[derive(serde::Deserialize, Default)]
 struct CreateParams {
     ttl: Option<String>,
     burn: Option<String>,
+    lang: Option<String>,
 }
 
 /// The most a request body may hold: room for a multipart envelope around
@@ -953,10 +958,15 @@ async fn create(
         .map(|v| v.as_bytes())
         .unwrap_or_default();
     // `curl -F file=@x`: the paste is the file, not the form around it. It
-    // is cut out of the same buffer, so the body is never held twice.
+    // is cut out of the same buffer, so the body is never held twice. Of the
+    // part's filename only a language name from `lang::NAMES` is kept.
+    let mut form_lang = None;
     if crate::multipart::is_form_data(content_type) {
         let part = match crate::multipart::parse(content_type, &body) {
-            Ok(part) => subslice_range(&body, part.data),
+            Ok(part) => {
+                form_lang = part.filename.and_then(crate::lang::from_filename);
+                subslice_range(&body, part.data)
+            }
             Err(e) => return text(StatusCode::BAD_REQUEST, format!("{e}\n")),
         };
         body.truncate(part.end);
@@ -994,9 +1004,27 @@ async fn create(
             )
         }
     };
+    // ?lang= is checked; a filename is only a hint, and one that names no
+    // language is not an error. The answer never repeats what was sent.
+    let lang = match params.lang.as_deref() {
+        Some(v) => match crate::lang::named(v) {
+            Some(l) => Some(l),
+            None => {
+                return text(
+                    StatusCode::BAD_REQUEST,
+                    "bad lang: use a language name such as rust, python or plain\n".into(),
+                )
+            }
+        },
+        None => headers
+            .get("x-filename")
+            .and_then(|v| crate::lang::from_filename(v.as_bytes()))
+            .or(form_lang),
+    };
     let opts = PasteOpts {
         ttl_secs,
         burn,
+        lang,
         ..Default::default()
     };
     let stored = store_paste(&ctx, ip, Arc::new(body), opts).await;

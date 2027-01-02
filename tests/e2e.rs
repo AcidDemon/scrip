@@ -1457,3 +1457,100 @@ fn tcp_delete_hint_token_is_not_logged() {
         "delete token leaked into logs: {logs:#?}"
     );
 }
+
+/// One raw request to the HTTP door: the status, the head in lower case
+/// and the body as text.
+fn http_send(port: u16, req: &[u8]) -> (u16, String, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.write_all(req).unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).unwrap();
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body = String::from_utf8_lossy(&buf[split + 4..]).to_string();
+    (status, head, body)
+}
+
+/// The filename of an upload is read for its extension and dropped. No
+/// log line holds it under any log_pastes setting, even at trace level,
+/// and neither do the database files. The TCP door reads no hint from a
+/// paste that looks like a header.
+#[test]
+fn the_filename_of_an_upload_is_never_logged() {
+    let form = b"--xyz\r\nContent-Disposition: form-data; name=\"file\"; \
+        filename=\"zq7lform.go\"\r\n\r\npackage main\r\n--xyz--\r\n";
+    let mut form_req = format!(
+        "POST / HTTP/1.0\r\nHost: e2e.local\r\n\
+         Content-Type: multipart/form-data; boundary=xyz\r\nContent-Length: {}\r\n\r\n",
+        form.len()
+    )
+    .into_bytes();
+    form_req.extend_from_slice(form);
+    let uploads: [(&[u8], &str); 3] = [
+        (
+            b"POST / HTTP/1.0\r\nHost: e2e.local\r\nX-Filename: zq7lhead.rs\r\n\
+              Content-Length: 2\r\n\r\nfn",
+            "x-scrip-lang: rust",
+        ),
+        (&form_req, "x-scrip-lang: go"),
+        (
+            b"POST / HTTP/1.0\r\nHost: e2e.local\r\nX-Filename: zq7l\xc2\x85bad.rs\r\n\
+              Content-Length: 2\r\n\r\nfn",
+            "",
+        ),
+    ];
+    for mode in ["off", "url", "full"] {
+        let sv = start_with_env(
+            &format!("log_pastes = \"{mode}\"\n"),
+            &[],
+            &[("RUST_LOG", "trace")],
+        );
+        for (req, want) in uploads {
+            let (st, _, reply) = http_send(sv.http_port, req);
+            assert_eq!(st, 200, "{mode}: {reply}");
+            let (st, head, _) = http_get(sv.http_port, &format!("/raw/{}", slug_of(&reply)));
+            assert_eq!(st, 200, "{mode}");
+            match want {
+                "" => assert!(!head.contains("x-scrip-lang"), "{mode}: {head}"),
+                want => assert!(head.contains(want), "{mode}: {head}"),
+            }
+        }
+        let reply = paste(sv.port, b"X-Filename: zq7ltcp.rs\r\n\r\nfn main() {}\n");
+        let (st, head, _) = http_get(sv.http_port, &format!("/raw/{}", slug_of(&reply)));
+        assert_eq!(st, 200, "{mode}");
+        assert!(!head.contains("x-scrip-lang"), "{mode}: {head}");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut logs: Vec<String> = Vec::new();
+        while logs.iter().filter(|l| l.contains("stored")).count() < 4 {
+            match sv
+                .logs
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(l) => logs.push(l),
+                Err(_) => panic!("{mode}: fewer than four stored lines: {logs:#?}"),
+            }
+        }
+        logs.extend(log_lines(&sv, Duration::from_millis(300)));
+        assert!(
+            !logs.iter().any(|l| l.contains("zq7l")),
+            "{mode}: a filename reached the log: {logs:#?}"
+        );
+        for entry in std::fs::read_dir(sv._dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            for marker in [&b"zq7lhead"[..], b"zq7lform", b"zq7l\xc2\x85bad"] {
+                assert!(
+                    !bytes.windows(marker.len()).any(|w| w == marker),
+                    "{mode}: {} holds a filename",
+                    path.display()
+                );
+            }
+        }
+    }
+}

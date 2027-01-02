@@ -1955,3 +1955,356 @@ async fn burn_read_says_so_and_sends_the_expiry() {
         assert!(!h.contains_key("x-scrip-burn"), "{method}: {h:?}");
     }
 }
+
+/// What curl 8.24.0 sends for `curl -F file=@b.go`, byte for byte.
+const CURL_GO_CT: &str =
+    "multipart/form-data; boundary=------------------------Qw6w52C9AY9N292DS5CGSN";
+const CURL_GO_BODY: &[u8] = b"--------------------------Qw6w52C9AY9N292DS5CGSN\r\n\
+Content-Disposition: form-data; name=\"file\"; filename=\"b.go\"\r\n\
+Content-Type: application/octet-stream\r\n\
+\r\n\
+package main\n\nfunc main() {}\n\
+\r\n\
+--------------------------Qw6w52C9AY9N292DS5CGSN--\r\n";
+
+/// Status, every X-Scrip-Lang value and body of one /raw answer. The
+/// shared client keeps one value per header name, which would hide a
+/// repeated header.
+fn raw_langs(port: u16, method: &str, slug: &str) -> (u16, Vec<String>, Vec<u8>) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    s.write_all(
+        format!("{method} /raw/{slug} HTTP/1.0\r\nHost: t.local\r\nContent-Length: 0\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).unwrap();
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&buf[..split]).to_string();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let langs = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("x-scrip-lang"))
+        .map(|(_, v)| v.trim().to_string())
+        .collect();
+    (status, langs, buf[split + 4..].to_vec())
+}
+
+fn lang_column(sv: &support::TestServer, slug: &str) -> Option<String> {
+    let conn = rusqlite::Connection::open(&sv.ctx.config.db_path).unwrap();
+    conn.query_row("SELECT lang FROM paste WHERE slug = ?1", [slug], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+/// The row holds `want` and a GET of /raw sends it, once, or sends none.
+fn assert_lang(sv: &support::TestServer, slug: &str, want: Option<&str>) {
+    assert_eq!(lang_column(sv, slug).as_deref(), want, "column of {slug}");
+    let (st, langs, _) = raw_langs(sv.port, "GET", slug);
+    assert_eq!(st, 200, "{slug}");
+    assert_eq!(langs, Vec::from_iter(want), "X-Scrip-Lang of {slug}");
+}
+
+fn paste_count(sv: &support::TestServer) -> i64 {
+    let conn = rusqlite::Connection::open(&sv.ctx.config.db_path).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM paste", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_way_of_naming_the_language_works_alone() {
+    let sv = serve(|c| c.rate_burst = 100.0).await;
+    let (st, _, body) = post_path(sv.port, "/?lang=rust", b"fn main() {}\n");
+    assert_eq!(st, 200);
+    assert_lang(&sv, &slug_of(&body), Some("rust"));
+
+    let (st, _, body) = post(sv.port, b"print(1)\n", "X-Filename: a.py\r\n");
+    assert_eq!(st, 200);
+    assert_lang(&sv, &slug_of(&body), Some("python"));
+
+    let ct = format!("Content-Type: {CURL_GO_CT}\r\n");
+    let (st, _, body) = post(sv.port, CURL_GO_BODY, &ct);
+    assert_eq!(st, 200, "{:?}", String::from_utf8_lossy(&body));
+    assert_lang(&sv, &slug_of(&body), Some("go"));
+    assert_eq!(raw_of(sv.port, &body), b"package main\n\nfunc main() {}\n");
+
+    let (st, _, body) = post(sv.port, b"no hint", "");
+    assert_eq!(st, 200);
+    assert_lang(&sv, &slug_of(&body), None);
+}
+
+/// The query beats X-Filename and X-Filename beats the form's filename.
+/// A header that gives no name leaves the choice to the form.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_query_beats_the_header_and_the_header_beats_the_form() {
+    let sv = serve(|c| c.rate_burst = 100.0).await;
+    for (path, header, want) in [
+        ("/?lang=toml", "X-Filename: a.py\r\n", "toml"),
+        ("/?lang=plain", "X-Filename: a.py\r\n", "plain"),
+        ("/", "X-Filename: a.py\r\n", "python"),
+        ("/", "X-Filename: README\r\n", "go"),
+        ("/", "", "go"),
+    ] {
+        let (st, _, body) = request(
+            sv.port,
+            &format!(
+                "POST {path} HTTP/1.0\r\nHost: t.local\r\n{header}Content-Type: {CURL_GO_CT}\r\nContent-Length: {}\r\n\r\n",
+                CURL_GO_BODY.len()
+            ),
+            CURL_GO_BODY,
+        );
+        assert_eq!(st, 200, "{path} {header:?}");
+        assert_lang(&sv, &slug_of(&body), Some(want));
+    }
+}
+
+/// A ?lang= outside the list is a 400 that names the problem and not the
+/// value, and stores nothing. Names are exact, in lower case. A raw `<`
+/// or a second lang key is refused before the check, also without the
+/// value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lang_outside_the_list_is_400_and_not_repeated() {
+    let sv = serve(|c| c.rate_burst = 100.0).await;
+    for path in [
+        "/?lang=nosuch",
+        "/?lang=%3Cscript%3E",
+        "/?lang=Rust",
+        "/?lang=rust%0A",
+        "/?lang=%FF",
+        "/?lang=",
+    ] {
+        let (st, _, body) = post_path(sv.port, path, b"x");
+        assert_eq!(st, 400, "{path}");
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "bad lang: use a language name such as rust, python or plain\n",
+            "{path}"
+        );
+    }
+    for (path, values) in [
+        ("/?lang=<script>", &["script", "<"][..]),
+        ("/?lang=nosuch&lang=zzother", &["nosuch", "zzother"][..]),
+    ] {
+        let (st, _, body) = post_path(sv.port, path, b"x");
+        assert_eq!(st, 400, "{path}");
+        let body = String::from_utf8_lossy(&body);
+        for v in values {
+            assert!(!body.contains(v), "{path}: {body:?}");
+        }
+    }
+    assert_eq!(paste_count(&sv), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ban_outranks_a_bad_lang() {
+    let sv = serve(|_| {}).await;
+    sv.ctx.bans.insert("127.0.0.1/32".parse().unwrap(), None);
+    for path in ["/?lang=nosuch", "/?lang=rust&lang=go"] {
+        let (st, _, _) = post_path(sv.port, path, b"x");
+        assert_eq!(st, 403, "{path}");
+    }
+}
+
+/// A filename that gives no name is no error: the paste is stored without
+/// a hint. No dot, a path, line breaks that HTTP lets through (NEL and
+/// U+2028), a tab, 4 KiB of name and bytes that are not UTF-8, the last
+/// ones with a good extension. A raw CR or LF ends the header line, so
+/// HTTP refuses that request and nothing is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filename_that_names_nothing_stores_the_paste_without_a_hint() {
+    let sv = serve(|c| c.rate_burst = 100.0).await;
+    let long = format!("{}.rs", "a".repeat(4096));
+    let names: [&[u8]; 11] = [
+        b"README",
+        b"../../etc/passwd",
+        b"a\xc2\x85.rs",
+        "a\u{2028}.rs".as_bytes(),
+        b"a\t.rs",
+        long.as_bytes(),
+        b"\xff\xfe.rs",
+        b"a\xc3.rs",
+        b"notes.txt",
+        b"archive.tar.gz",
+        b"",
+    ];
+    let send = |name: &[u8]| {
+        let mut req =
+            b"POST / HTTP/1.0\r\nHost: t.local\r\nContent-Length: 5\r\nX-Filename: ".to_vec();
+        req.extend_from_slice(name);
+        req.extend_from_slice(b"\r\n\r\nhello");
+        request(sv.port, "", &req)
+    };
+    for name in names {
+        let (st, _, body) = send(name);
+        let shown = String::from_utf8_lossy(&name[..name.len().min(40)]);
+        assert_eq!(st, 200, "{shown:?}, {} bytes", name.len());
+        assert_lang(&sv, &slug_of(&body), None);
+    }
+    let stored = paste_count(&sv);
+    for name in [&b"a\r\n .rs"[..], b"a\n.rs", b"a\r.rs"] {
+        let (st, _, _) = send(name);
+        assert_eq!(st, 400, "{:?}", String::from_utf8_lossy(name));
+    }
+    assert_eq!(paste_count(&sv), stored);
+}
+
+/// GET and POST of /raw send the stored name exactly once, on a normal
+/// read and on the read that burns the paste. HEAD and the 404 after the
+/// burn send none.
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_sends_the_stored_name_once() {
+    let sv = serve(|_| {}).await;
+    let (_, _, body) = post_path(sv.port, "/?lang=rust", b"fn x() {}");
+    let slug = slug_of(&body);
+    for method in ["GET", "POST"] {
+        let (st, langs, raw) = raw_langs(sv.port, method, &slug);
+        assert_eq!(st, 200, "{method}");
+        assert_eq!(langs, ["rust"], "{method}");
+        assert_eq!(raw, b"fn x() {}", "{method}");
+    }
+    let (st, h, _) = head(sv.port, &format!("/raw/{slug}"));
+    assert_eq!(st, 200);
+    assert!(!h.contains_key("x-scrip-lang"), "HEAD: {h:?}");
+
+    for method in ["GET", "POST"] {
+        let (_, _, body) = post_path(sv.port, "/?burn=1&lang=go", b"once");
+        let slug = slug_of(&body);
+        let (st, h, _) = head(sv.port, &format!("/raw/{slug}"));
+        assert_eq!(st, 200);
+        assert!(!h.contains_key("x-scrip-lang"), "HEAD: {h:?}");
+        let (st, langs, raw) = raw_langs(sv.port, method, &slug);
+        assert_eq!(st, 200, "{method}");
+        assert_eq!(langs, ["go"], "{method}");
+        assert_eq!(raw, b"once", "{method}");
+        let (st, langs, _) = raw_langs(sv.port, method, &slug);
+        assert_eq!(st, 404, "{method}");
+        assert!(langs.is_empty(), "{method}: {langs:?}");
+    }
+}
+
+/// The lang column is looked up again on every read, so a row holding
+/// anything but a listed name, written here straight to the database,
+/// sends no header, and its body still arrives. A listed name written the
+/// same way is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_lang_outside_the_list_sends_no_header() {
+    let sv = serve(|_| {}).await;
+    let conn = rusqlite::Connection::open(&sv.ctx.config.db_path).unwrap();
+    let values = [
+        "'nosuch'",
+        "'Rust'",
+        "'rust '",
+        "' rust'",
+        "'rust' || char(13, 10) || 'x-evil: 1'",
+        "''",
+        "'<script>'",
+        "CAST(x'ff' AS TEXT)",
+        "'toml'",
+    ];
+    for (i, value) in values.iter().enumerate() {
+        let want: &[&str] = if *value == "'toml'" { &["toml"] } else { &[] };
+        for burn in [false, true] {
+            let slug = format!("lang{i}{}", u8::from(burn));
+            sv.ctx
+                .store
+                .insert_paste_opts(NewPaste {
+                    slug: &slug,
+                    body: b"kept",
+                    source_ip: "::1",
+                    created_at: 1,
+                    expires_at: far(),
+                    burn,
+                    ..Default::default()
+                })
+                .unwrap();
+            conn.execute(
+                &format!("UPDATE paste SET lang = {value} WHERE slug = ?1"),
+                [&slug],
+            )
+            .unwrap();
+            let (st, langs, raw) = raw_langs(sv.port, "GET", &slug);
+            assert_eq!(st, 200, "{value}");
+            assert_eq!(langs, want, "{value} burn={burn}");
+            assert_eq!(raw, b"kept", "{value}");
+        }
+    }
+}
+
+/// A hint changes nothing in the JSON reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_json_reply_is_the_same_with_a_hint() {
+    let sv = serve(|_| {}).await;
+    for (path, extra) in [("/?lang=rust", ""), ("/", "X-Filename: a.py\r\n")] {
+        let (st, h, body) = request(
+            sv.port,
+            &format!(
+                "POST {path} HTTP/1.0\r\nHost: t.local\r\nAccept: application/json\r\n{extra}Content-Length: 1\r\n\r\n"
+            ),
+            b"x",
+        );
+        assert_eq!(st, 200, "{path}");
+        assert_eq!(h["content-type"], "application/json");
+        assert!(!h.contains_key("x-scrip-lang"), "{h:?}");
+        let body = String::from_utf8(body).unwrap();
+        let slug = json_string_field(&body, "url").rsplit('/').next().unwrap();
+        let token = &h["x-delete-token"];
+        let expires = json_expires_at(&body);
+        assert_eq!(
+            body,
+            format!(
+                "{{\"url\":\"https://t.local/{slug}\",\"raw_url\":\"https://t.local/raw/{slug}\",\"delete_token\":\"{token}\",\"expires_at\":{expires}}}\n"
+            )
+        );
+    }
+}
+
+/// The filename goes no further than the lookup: it is not in the reply,
+/// the view page, the raw answer, the row, or the database and WAL files.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_filename_is_not_stored_or_sent_back() {
+    let sv = serve(|_| {}).await;
+    let form = b"--xyz\r\nContent-Disposition: form-data; name=\"file\"; filename=\"zq7fform.go\"\r\n\r\npackage main\r\n--xyz--\r\n";
+    let uploads = [
+        post(sv.port, b"fn main() {}", "X-Filename: zq7fhead.rs\r\n"),
+        post(sv.port, form, XYZ),
+    ];
+    let mut seen = Vec::new();
+    for (st, h, body) in uploads {
+        assert_eq!(st, 200);
+        let slug = slug_of(&body);
+        seen.push(format!("{h:?}"));
+        seen.push(String::from_utf8_lossy(&body).into_owned());
+        for path in [format!("/{slug}"), format!("/raw/{slug}")] {
+            let (st, h, page) = get(sv.port, &path);
+            assert_eq!(st, 200, "{path}");
+            seen.push(format!("{h:?}"));
+            seen.push(String::from_utf8_lossy(&page).into_owned());
+        }
+    }
+    assert_lang(
+        &sv,
+        &slug_of(&post(sv.port, b"x", "X-Filename: a.rs\r\n").2),
+        Some("rust"),
+    );
+    for text in &seen {
+        assert!(!text.contains("zq7f"), "{text}");
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(sv._dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        files.push(path.display().to_string());
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            !bytes.windows(4).any(|w| w == b"zq7f"),
+            "{} holds the filename",
+            path.display()
+        );
+    }
+    assert!(files.iter().any(|f| f.ends_with("t.db-wal")), "{files:?}");
+}
