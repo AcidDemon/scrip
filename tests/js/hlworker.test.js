@@ -64,6 +64,24 @@ test("the guess comes from the sample", () => {
   assert.equal(got.lang, "rust");
 });
 
+test("the guess reads the sample and not the text", () => {
+  const got = answer(hljs, { id: 1, text: "ok\n".repeat(50), lang: null, sample: RUST_SAMPLE });
+  assert.equal(got.named, false);
+  assert.equal(got.lang, "rust");
+});
+
+test("illegal input is still highlighted", () => {
+  const text = "{ x }";
+  const got = answer(hljs, { id: 1, text, lang: "json", sample: "" });
+  assert.equal(got.html, hljs.highlight(text, { language: "json", ignoreIllegals: true }).value);
+  assert.notEqual(got.html, hljs.highlight(text, { language: "json", ignoreIllegals: false }).value);
+});
+
+test("a job with fields missing still gets an answer", () => {
+  assert.deepEqual(answer(hljs, undefined), { id: undefined, named: false, lang: null });
+  assert.equal(answer(hljs, { id: 1, lang: "rust" }).html, "");
+});
+
 test("nothing detected: lang is null and there is no html", () => {
   const sample = Array(50).fill("ok").join("\n");
   const got = answer(hljs, { id: 1, text: sample, lang: null, sample });

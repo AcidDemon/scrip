@@ -838,14 +838,14 @@ fn full_journey_tcp_paste_to_browser_view() {
     assert!(head.contains("content-type: text/plain; charset=utf-8"));
     assert_eq!(raw, payload);
 
-    // every asset the served page links actually resolves (hl.js, nix.js,
-    // log.js, ansi.js, view.js, view.css, and the default theme)
+    // every asset the served page links actually resolves (ansi.js, view.js,
+    // view.css, and the default theme); highlight.js loads in the worker
     let page = String::from_utf8_lossy(&page);
     let linked: Vec<&str> = page
         .split('"')
         .filter(|s| s.starts_with("/assets/"))
         .collect();
-    assert_eq!(linked.len(), 7, "{linked:?}");
+    assert_eq!(linked.len(), 4, "{linked:?}");
     for a in linked {
         let (st, _, body) = http_get(sv.http_port, a);
         assert_eq!(st, 200, "{a}");

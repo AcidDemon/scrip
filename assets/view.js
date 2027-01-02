@@ -49,7 +49,7 @@
       return Object.prototype.hasOwnProperty.call(EXT, name) ? EXT[name] : "txt";
     },
     // The text without carriage returns. The HTML parser turns a "\r" into a
-    // line break when wrapLines writes markup, adding rows that are not lines
+    // line break when the page writes markup, adding rows that are not lines
     // of the paste.
     pageText: function (text) {
       return text.replace(/\r/g, "");
@@ -58,6 +58,51 @@
     // height, so a row holding only them collapses without a newline.
     drawsNothing: function (text) {
       return /^\f*$/.test(text);
+    },
+    // Highlighting runs in a worker. The page gives up on a pass that takes
+    // longer than HL_LIMIT_MS, and draws plain rows when no answer has come
+    // after HL_WAIT_MS.
+    HL_LIMIT_MS: 2000,
+    HL_WAIT_MS: 150,
+    // Whether html holds only what highlight.js writes: <span class="...">
+    // with a-z, 0-9, "_", "-" and spaces in the class, </span>, the five
+    // references &amp; &lt; &gt; &quot; &#x27;, and text without "<" or "&".
+    // A sticky regex takes one piece at a time, so the time grows with the
+    // length of the string.
+    safeMarkup: function (html) {
+      if (typeof html !== "string") return false;
+      var piece = /<span class="[a-z0-9_ -]*">|<\/span>|&(?:amp|lt|gt|quot|#x27);|[^<&]+/y;
+      while (piece.lastIndex < html.length) {
+        if (!piece.test(html)) return false;
+      }
+      return true;
+    },
+    // Highlighted markup as rows, one block per line, so CSS counters can
+    // number them. Spans may cross newlines (block comments): each row closes
+    // the ones still open and the next row opens them again. A trailing line
+    // break makes no row of its own unless keepLast is true.
+    lineMarkup: function (html, keepLast) {
+      var openTags = [];
+      var lines = html.split("\n");
+      if (!keepLast && lines.length > 1 && lines[lines.length - 1].replace(/<[^>]*>/g, "") === "") lines.pop();
+      var out = lines.map(function (line) {
+        var prefix = openTags.join("");
+        var tokens = line.match(/<span[^>]*>|<\/span>/g) || [];
+        tokens.forEach(function (t) {
+          if (t === "</span>") openTags.pop();
+          else openTags.push(t);
+        });
+        var suffix = "";
+        for (var i = 0; i < openTags.length; i++) suffix += "</span>";
+        // an empty block serializes to nothing on copy; a real newline inside
+        // keeps blank lines present in selections
+        var body = line === "" ? "\n" : prefix + line + suffix;
+        if (line !== "" && lib.drawsNothing(line.replace(/<[^>]*>/g, ""))) body += "\n";
+        return '<span class="line">' + body + "</span>";
+      });
+      // blocks break lines visually and copy as newlines; a joining "\n"
+      // would double every break under pre-wrap
+      return out.join("");
     },
     // burn is true for the POST that reads a burn paste, where a 404 can
     // also mean that somebody else read it first.
@@ -422,36 +467,19 @@
   langPick.appendChild(rest);
   langPick.addEventListener("change", function () { setLang(langPick.value); });
 
-  // Rewrap the highlighted markup one logical line per element so CSS
-  // counters can number them. Highlight spans may cross newlines (block
-  // comments); reopen the span stack on each line to keep markup valid.
-  function wrapLines() {
-    var openTags = [];
-    var lines = c.innerHTML.split("\n");
-    if (lines.length > 1 && /\n$/.test(shown) && lines[lines.length - 1].replace(/<[^>]*>/g, "") === "") lines.pop();
-    var out = lines.map(function (line) {
-      var prefix = openTags.join("");
-      var tokens = line.match(/<span[^>]*>|<\/span>/g) || [];
-      tokens.forEach(function (t) {
-        if (t === "</span>") openTags.pop();
-        else openTags.push(t);
-      });
-      var suffix = "";
-      for (var i = 0; i < openTags.length; i++) suffix += "</span>";
-      // an empty block serializes to nothing on copy; a real newline inside
-      // keeps blank lines present in selections
-      var body = line === "" ? "\n" : prefix + line + suffix;
-      if (line !== "" && lib.drawsNothing(line.replace(/<[^>]*>/g, ""))) body += "\n";
-      return '<span class="line">' + body + "</span>";
-    });
-    // blocks break lines visually and copy as newlines; a joining "\n"
-    // would double every break under pre-wrap
-    c.innerHTML = out.join("");
+  // The page's one write of markup: the rows of the worker's markup, and only
+  // when lib.safeMarkup finds nothing in it but spans with a class and
+  // escaped text. A paste that ends in carriage returns after its last line
+  // feed keeps that row, as plainLines does.
+  function wrapLines(html) {
+    if (!lib.safeMarkup(html)) return false;
+    c.innerHTML = lib.lineMarkup(html, !/\n$/.test(shown));
+    return true;
   }
 
-  // Highlighting adds a node per token and wrapping adds one per line.
-  // Limit both text size and line count to avoid freezing the tab on minified
-  // files or newline-heavy pastes. Raise these limits or use a worker if needed.
+  // Highlighting adds a node per token and wrapping adds one per line, and
+  // the page builds those nodes itself. Limit both text size and line count
+  // to avoid freezing the tab on minified files or newline-heavy pastes.
   var MAX_HL_CHARS = 128 * 1024;
   var MAX_HL_LINES = 20000;
   // Above the highlight limits each line still gets a plain element, for the
@@ -553,6 +581,10 @@
   // X-Scrip-Burn: 1 comes with the read that deleted a burn paste.
   var BURNED = "This paste was deleted on the server when you opened it. " +
     "Copy or download it now. A reload shows nothing.";
+  // The server deletes a burn paste as it sends the headers, so a body that
+  // breaks off after them cannot be fetched again.
+  var BURN_CUT = "the paste was deleted on the server when you opened it, but its " +
+    "text did not arrive. A reload shows nothing.";
 
   // One notice above the paste, with a line for each that applies.
   function showNotices(burned, incomplete) {
@@ -565,15 +597,176 @@
     note.hidden = false;
   }
 
+  // Highlighting runs in a worker: a page can stop a worker but not its own
+  // thread, and some grammars take minutes on the wrong paste. There is one
+  // worker at a time with one job at a time. job is the job sent last, until
+  // its rows are on the page or the page gives up on it.
+  var worker = null;
+  var workerReady = false;
+  var job = null;
+  var jobCount = 0;
+  // The status bar of the last render, for a note that comes after it.
+  var factParts = [];
+  var HL_SLOW = "highlighting off, it took longer than 2 s";
+  var HL_NONE = "highlighting off, not available in this browser";
+  // Whether the rows on the page are in the paste's own colours.
+  var inColour = false;
+  // A #L link scrolls the page once, when the first rows are on it.
+  var scrollToHash = false;
+
+  function startWorker() {
+    if (worker) return;
+    var w;
+    try {
+      // The tagged directory of the shipped theme: a changed worker gets a new URL.
+      w = new Worker(defaultLink.href.replace(/[^/]+$/, "hlworker.js"));
+    } catch (e) {
+      return;
+    }
+    w.onmessage = function (e) { if (w === worker) fromWorker(e.data); };
+    w.onerror = function () { if (w === worker) failed(); };
+    worker = w;
+    workerReady = false;
+  }
+
+  function stopWorker() {
+    if (worker) worker.terminate();
+    worker = null;
+  }
+
+  // The worker did not load, or a pass threw. It is not used again.
+  function failed() {
+    stopWorker();
+    if (job) giveUp(HL_NONE);
+  }
+
+  function fromWorker(data) {
+    if (data && data.ready === true) {
+      workerReady = true;
+      if (job && !job.sent) postJob();
+    } else if (data && job && job.sent && !job.answer && data.id === job.id) {
+      clearTimeout(job.limit);
+      job.answer = data;
+      showAnswer();
+    }
+  }
+
+  // Sends the text to the worker. Until the answer the page keeps what it
+  // shows, "loading…" or the rows before, for HL_WAIT_MS, and then draws
+  // plain rows. A worker that is ready late gets HL_WAIT_MS from then on.
+  // Rows in the paste's own colours go at once: copy promises to show in
+  // plain text what it copied.
+  function highlight(lines, fromColour) {
+    var offered = LANGS_REST.indexOf(lang) >= 0;
+    setClass(offered ? "language-" + lang + " hljs" : "hljs");
+    langPick.value = offered ? lang : "plain";
+    job = { id: ++jobCount, text: lib.pageText(shown), lang: lang || null, lines: lines };
+    if (fromColour) drawPlain();
+    startWorker();
+    if (!worker) {
+      giveUp(HL_NONE);
+      return;
+    }
+    job.wait = setTimeout(drawPlain, lib.HL_WAIT_MS);
+    if (workerReady) postJob();
+  }
+
+  // The limit runs from here, when a worker that is ready has the job.
+  function postJob() {
+    job.sent = true;
+    worker.postMessage({ id: job.id, text: job.text, lang: job.lang, sample: lib.detectSample(job.text) });
+    job.limit = setTimeout(function () { giveUp(HL_SLOW); }, lib.HL_LIMIT_MS);
+    clearTimeout(job.wait);
+    job.wait = setTimeout(drawPlain, lib.HL_WAIT_MS);
+  }
+
+  function setClass(names) {
+    c.className = names;
+    applyLines();
+    applyWrap();
+  }
+
+  function drawPlain() {
+    if (!job || job.plain) return;
+    job.plain = true;
+    plainLines(job.lines);
+    rowsShown();
+  }
+
+  // A pass that has not answered is stopped with its worker, so the tab
+  // never runs two.
+  function endJob() {
+    if (!job) return;
+    clearTimeout(job.wait);
+    clearTimeout(job.limit);
+    if (job.sent && !job.answer) stopWorker();
+    job = null;
+  }
+
+  // The plain rows stay, or come now, and the status bar says why.
+  function giveUp(note) {
+    stopWorker();
+    drawPlain();
+    endJob();
+    facts.textContent = factParts.concat(note).join(" · ");
+  }
+
+  function selecting() {
+    var sel = window.getSelection ? window.getSelection() : null;
+    return !!sel && !sel.isCollapsed && sel.containsNode(c, true);
+  }
+
+  function showAnswer() {
+    var a = job.answer;
+    if (a.lang === null) {
+      // Nothing detected.
+      setClass("hljs");
+      langPick.value = "plain";
+      drawPlain();
+      endJob();
+      return;
+    }
+    // Plain rows with text selected in them stay until the selection is gone.
+    if (job.plain && selecting()) return;
+    if (typeof a.lang !== "string" || !/^[a-z0-9_-]+$/.test(a.lang) || !wrapLines(a.html)) {
+      giveUp(HL_NONE);
+      return;
+    }
+    // The classes highlight.js left on the element: the name asked for, then
+    // the grammar's own name if it differs; or the guess.
+    setClass(a.named === true && job.lang
+      ? "language-" + job.lang + " hljs" + (a.lang === job.lang ? "" : " language-" + a.lang)
+      : "hljs language-" + a.lang);
+    var m = /language-(\S+)/.exec(c.className);
+    var detected = m ? m[1] : "plain";
+    langPick.value = LANGS.indexOf(detected) >= 0 ? detected : "plain";
+    endJob();
+    rowsShown();
+  }
+
+  document.addEventListener("selectionchange", function () {
+    if (job && job.answer && !selecting()) showAnswer();
+  });
+
+  function rowsShown() {
+    if (scrollToHash && c.querySelector(".line")) {
+      scrollToHash = false;
+      selectLines(parseHash(), true);
+    } else {
+      paint(parseHash());
+    }
+  }
+
   function render() {
-    c.className = "";
-    c.textContent = lib.pageText(shown);
-    // Clear highlight.js's marker so it can highlight again after a language change.
-    delete c.dataset.highlighted;
+    // A new render replaces the job before it, answered or not.
+    endJob();
+    var fromColour = inColour;
+    inColour = false;
     // Trailing newline trimmed first, or the count is one ahead of the rows
     // wrapLines renders.
     var lines = shown.replace(/\n$/, "").split("\n");
     var parts = [humanBytes(new Blob([raw]).size), lines.length + " lines"];
+    factParts = parts;
     if (expiry) parts.push(expiry);
     // Escape sequences whose colours are over the limits.
     var coloursOff = hasAnsi && runs === null;
@@ -581,6 +774,7 @@
     ansiBtn.ariaPressed = colours ? "true" : "false";
     if (lines.length > MAX_NUMBERED_LINES) {
       c.className = "hljs";
+      c.textContent = lib.pageText(shown);
       parts.push((coloursOff ? "highlighting, colours and line numbers off" :
         "highlighting and line numbers off") + ", over " + MAX_NUMBERED_LINES + " lines");
       linesBtn.hidden = true;
@@ -590,10 +784,12 @@
       return;
     }
     var big = tooBigToHighlight(shown);
+    var toWorker = false;
     if (colours) {
       c.className = "hljs"; // theme colours wherever the paste sets none
       langPick.hidden = true;
       colourLines(runs);
+      inColour = true;
     } else if (coloursOff || big) {
       c.className = "hljs";
       parts.push(!coloursOff ? "highlighting off, large paste" :
@@ -606,29 +802,16 @@
       if (lang === "plain") {
         c.className = "hljs"; // theme colours, no tokenizer pass
         langPick.value = "plain";
+        plainLines(lines);
       } else {
-        if (lang && hljs.getLanguage(lang)) {
-          c.className = "language-" + lang;
-          hljs.highlightElement(c);
-        } else {
-          var name = hljs.highlightAuto(lib.detectSample(shown)).language;
-          if (name) {
-            c.className = "hljs language-" + name;
-            hljs.highlightElement(c);
-          } else {
-            c.className = "hljs";
-          }
-        }
-        var m = /language-(\S+)/.exec(c.className);
-        var detected = m ? m[1] : "plain";
-        langPick.value = LANGS.indexOf(detected) >= 0 ? detected : "plain";
+        toWorker = true;
       }
-      wrapLines();
     }
     applyLines();
     applyWrap();
     facts.textContent = parts.join(" · ");
-    paint(parseHash());
+    if (toWorker) highlight(lines, fromColour);
+    else rowsShown();
   }
 
   document.addEventListener("keydown", function (e) {
@@ -650,6 +833,8 @@
   function load(method) {
     var burned = false;
     var incomplete = null;
+    // The worker loads while the paste is fetched. ?lang=plain needs none.
+    if (lang !== "plain") startWorker();
     fetch("/raw/" + slug, { method: method })
       .then(function (r) {
         if (!r.ok) throw new Error(r.status);
@@ -669,11 +854,13 @@
         delete document.body.dataset.burn;
         showNotices(burned, incomplete);
         readAnsi();
+        scrollToHash = true;
         render();
         wireAnchors();
-        if (c.querySelector(".line")) { selectLines(parseHash(), true); }
       })
-      .catch(function (e) { c.textContent = lib.loadErrorText(Number(e && e.message), burn); });
+      .catch(function (e) {
+        c.textContent = burned ? BURN_CUT : lib.loadErrorText(Number(e && e.message), burn);
+      });
   }
 
   if (burn) {

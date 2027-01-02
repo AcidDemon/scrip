@@ -283,6 +283,8 @@ test("copy switches to plain text as the colours button does", async () => {
   }
   byButton.press("c");
   byCopy.press("y");
+  // The highlighted rows come with the worker's answer, after the key.
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(snapshot(byCopy), snapshot(byButton));
   assert.equal(byCopy.elements.c.className, "hljs language-python nowrap");
 });

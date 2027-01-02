@@ -103,6 +103,9 @@ bar overrides it, as does `?lang=rust`.
 Logs are the exception: `?lang=log` covers journalctl, syslog and the usual
 bracketed-level formats, but it never wins detection on its own, because a log
 grammar matches a little of almost any text.
+Highlighting runs in a worker, so a slow grammar cannot freeze the tab. A
+paste that takes longer than 2 seconds to highlight shows as plain text, and
+the status bar says so.
 `https://paste.example.com/raw/<slug>` serves the exact bytes as `text/plain`,
 which is what you want for `curl` and `wget`. The `X-Scrip-Expires` header
 holds the paste's expiry in Unix seconds, and the read that deletes a burn
