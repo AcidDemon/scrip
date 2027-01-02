@@ -82,6 +82,8 @@ const VENDORED: [(&str, &str, &str); 10] = [
 
 /// Hash of every vendored file. Swapping any of them moves all their URLs,
 /// so a browser holding last year's copy under `immutable` never reuses it.
+/// The worker's policy is hashed as well, because a cached worker keeps the
+/// policy it was first served with.
 pub static VENDORED_TAG: LazyLock<String> = LazyLock::new(|| {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
@@ -90,6 +92,7 @@ pub static VENDORED_TAG: LazyLock<String> = LazyLock::new(|| {
         h.update((body.len() as u64).to_le_bytes());
         h.update(body);
     }
+    h.update(WORKER_CSP);
     h.finalize()[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
