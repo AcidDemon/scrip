@@ -1019,6 +1019,86 @@ async fn no_command_line_carries_a_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_program_gets_the_key_in_its_environment() {
+    if skip_age("no_program_gets_the_key_in_its_environment") {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    // Every program the script runs goes through a shim that logs its name
+    // and whether its environment holds a key, yes or no. The environment
+    // itself goes nowhere.
+    let log = user.dir.path().join("env.log");
+    let shims = user.dir.path().join("shims");
+    std::fs::create_dir(&shims).unwrap();
+    for tool in TOOLS {
+        let Some(real) = which(tool, &user.path) else {
+            continue;
+        };
+        let shim = shims.join(tool);
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$(export -p)\" in\n\
+                 *[Aa][Gg][Ee]-[Ss][Ee][Cc][Rr][Ee][Tt]-[Kk][Ee][Yy]-*) held=yes ;;\n\
+                 *) held=no ;;\n\
+                 esac\n\
+                 printf '%s %s\\n' {tool} \"$held\" >>'{}'\n\
+                 exec '{}' \"$@\"\n",
+                log.display(),
+                real.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut path = OsString::from(&shims);
+    path.push(":");
+    path.push(&user.path);
+    user.path = path;
+    // The user's environment holds the names the script gives the key and
+    // the link.
+    let run = |args: &[&str], input: &[u8]| {
+        let mut cmd = user.command(Path::new(SCRIPT_PATH), args);
+        for name in ["key", "made", "frag", "line", "bare"] {
+            cmd.env(name, "dummy");
+        }
+        let mut child = cmd.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input);
+        finish(child)
+    };
+    // The programs of one run include `want`, and none of them got a key.
+    // The log then starts afresh.
+    let check = |what: &str, want: &[&str]| {
+        let started = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        for tool in want {
+            assert!(
+                started.lines().any(|l| l.split(' ').next() == Some(*tool)),
+                "{what}: no {tool} in the log:\n{started}"
+            );
+        }
+        for line in started.lines() {
+            let (tool, held) = line.split_once(' ').unwrap();
+            assert_eq!(held, "no", "{what}: {tool} got a key in its environment");
+        }
+    };
+
+    let (url, key) = printed_link(&run(&["-e"], b"between two people\n"));
+    check("-e", &["age-keygen", "age", "curl"]);
+    let link = format!("{}#{key}", local(&url, sv.port));
+    let o = run(&["get", &link], b"");
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert_eq!(o.stdout, b"between two people\n");
+    check("get with the link as argument", &["curl", "age"]);
+    let o = run(&["get"], format!("{link}\n").as_bytes());
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert_eq!(o.stdout, b"between two people\n");
+    check("get with the link on standard input", &["curl", "age"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pastes_that_end_at_once_keep_every_line() {
     if skip("pastes_that_end_at_once_keep_every_line") {
         return;

@@ -17,6 +17,9 @@
 # machine can read the arguments of a running program, and some shells run
 # printf as one.
 set -eu
+# A variable that comes in from the environment keeps its export flag, so a
+# key or a link put in one would reach every program the script starts.
+unset key made frag line bare
 
 # The server writes its own address between these quotes when it serves
 # this file. Left empty, the script needs SCRIP_URL.

@@ -411,7 +411,10 @@ would take for the encrypted paste. Armour needs the key, which goes to
 stdout. If a signal stops age, most often
 SIGPIPE when the reader stops early, scrip exits with age's status and no
 error line, the same way a plain paste ends. The key is never an argument or
-in the environment, and scrip writes it to no file of its own. Each run works
+in the environment, and scrip writes it to no file of its own. A variable
+that comes in from the environment keeps its export flag when the script
+assigns to it, so the script starts by unsetting `key`, `made`, `frag`,
+`line` and `bare`. Each run works
 in its own folder, `run.<host>.<pid>` in the state folder, made with a
 `mkdir` that fails if the name exists and removed on every exit. TMPDIR
 points into it, so that a shell that keeps here-documents in files (mksh,
@@ -522,7 +525,7 @@ it.
 | property (proptest) | any chunking reassembles byte-identical, a file without CRLF and its boundary in it leaves a multipart upload byte-identical, slug distribution passes chi-square, the bucket never exceeds burst or goes negative, CIDR containment agrees with a reference implementation, a leading line always disarms the probe check |
 | integration | store against a temp DB: concurrent inserts on the PRIMARY KEY, quota refusal at the boundary, the reaper deleting exactly the expired rows |
 | API contract | the router on an ephemeral port: status codes, content types, CSP and nosniff on every response, the slug gate, 413 on oversize bodies |
-| client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token or key in the arguments of any program, the 64 MiB cap of `get`, plaintext for a link with a key, damaged keys in links; with `age` on the PATH, else skipped with a message: encrypted round trips, wrong keys, kept burn pastes, a reader that stops early, a hostile server on `get`, no key in any request, and nothing left behind, also after SIGKILL |
+| client | `client/scrip` run with `sh` against the router and a fake server: pastes, `ttl` and burn, token file modes and expiry, deletes, error replies, replies with shell syntax in every value, no token or key in the arguments of any program, the 64 MiB cap of `get`, plaintext for a link with a key, damaged keys in links; with `age` on the PATH, else skipped with a message: encrypted round trips, wrong keys, kept burn pastes, a reader that stops early, a hostile server on `get`, no key in any request or in the environment of any program, and nothing left behind, also after SIGKILL |
 | end-to-end | the release binary as a child process, driven over real sockets, including misbehaving clients, SIGTERM mid-connection, and every startup failure mode |
 | security | traversal and injection slugs, ban enforcement timing, rate limits per /32 and per /64, slowloris, an assertion that paste bytes never reach a `text/html` body, and that opening a burn paste's page never reads it |
 | fuzz | cargo-fuzz over the read loop, slug routing, the TOML loader, duration parsing, X-Forwarded-For, the PROXY protocol parser, and the multipart parser |
