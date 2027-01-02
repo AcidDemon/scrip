@@ -57,13 +57,15 @@
         <button type="button" data-copy="x2"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="5.4" y="5.4" width="8.2" height="8.2" rx="1.2"/><path d="M10.6 5.4V3.6a1.2 1.2 0 0 0-1.2-1.2H3.6a1.2 1.2 0 0 0-1.2 1.2v5.8a1.2 1.2 0 0 0 1.2 1.2h1.8"/></svg>copy</button>
       </div>
       <p class="note">Handy shell function: <code>scrip() { nc -N {host} {tcp_port}; }</code> then <code>dmesg | scrip</code>.</p>
-      <p class="note">OpenBSD netcat needs <code>-N</code> to close the connection when its input ends. GNU netcat wants <code>-q1</code>, busybox does it by itself. Without it, scrip answers after {idle_timeout_secs} s of silence.</p>
+      <p class="note">OpenBSD netcat needs <code>-N</code> to close the connection when its input ends. GNU netcat wants <code>-q1</code>, busybox does it by itself. Without it, scrip answers after {idle_timeout_secs} s of silence.</p><!--client-->
       <p class="note">with the scrip client, a shell script that needs only curl:</p>
       <div class="cmd">
-        <pre id="x5" data-cmd="curl -o ~/.local/bin/scrip {base_url}/assets/scrip &amp;&amp; chmod +x ~/.local/bin/scrip"><span class="k">curl</span> -o ~/.local/bin/scrip <span class="s">{base_url}/assets/scrip</span> &amp;&amp; <span class="k">chmod</span> +x ~/.local/bin/scrip</pre>
+        <pre id="x5" data-cmd="curl -fsS --create-dirs -o ~/.local/bin/scrip {base_url}/assets/scrip &amp;&amp; chmod +x ~/.local/bin/scrip"><span class="k">curl</span> -fsS --create-dirs -o ~/.local/bin/scrip <span class="s">{base_url}/assets/scrip</span> &amp;&amp; <span class="k">chmod</span> +x ~/.local/bin/scrip</pre>
         <button type="button" data-copy="x5"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="5.4" y="5.4" width="8.2" height="8.2" rx="1.2"/><path d="M10.6 5.4V3.6a1.2 1.2 0 0 0-1.2-1.2H3.6a1.2 1.2 0 0 0-1.2 1.2v5.8a1.2 1.2 0 0 0 1.2 1.2h1.8"/></svg>copy</button>
-      </div>
+      </div><!--plain-http-->
+      <p class="note">Over plain HTTP, anyone on the way can change the script, so read it before you run it.</p><!--/plain-http-->
       <p class="note"><code>scrip file</code> or <code>dmesg | scrip</code> prints the link and keeps the delete token, and <code>scrip rm &lt;link&gt;</code> deletes the paste.</p>
+      <p class="note">A shell function named <code>scrip</code>, like the one above, hides the client.</p><!--/client-->
     </section>
 
     <section id="read">

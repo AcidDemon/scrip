@@ -6,6 +6,10 @@ use serde::Deserialize;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/scrip/scrip.toml";
 
+/// `base_url` when the config sets none. On a user's machine it names that
+/// machine, so the client does not get it as its default server.
+pub(crate) const DEFAULT_BASE_URL: &str = "http://localhost:8080";
+
 /// Detail logged for stored pastes: "full" includes the stored id, size and
 /// author IP, "url" omits the IP, and "off" records only size. Logs can
 /// outlive paste expiry and takedown. Defaults to "url", or "off" with
@@ -75,7 +79,7 @@ impl Default for Config {
             ],
             listen_http: vec!["127.0.0.1:8080".parse().unwrap()],
             public_tcp_port: None,
-            base_url: "http://localhost:8080".into(),
+            base_url: DEFAULT_BASE_URL.into(),
             db_path: "scrip.db".into(),
             trusted_proxies: vec!["127.0.0.0/8".into(), "::1/128".into()],
             tcp_proxy_protocol: false,

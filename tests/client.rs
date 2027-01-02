@@ -611,6 +611,8 @@ async fn the_server_serves_the_client_with_its_base_url_as_default() {
     for base in [
         "https://t.local",
         "http://paste.example.com:8080/p/a_b~c.d-e",
+        // Only the built-in base_url itself goes without.
+        "http://localhost:8081",
     ] {
         let sv = serve(|c| c.base_url = base.into()).await;
         let (st, h, body) = get(sv.port, "/assets/scrip");
@@ -628,7 +630,10 @@ async fn the_server_serves_the_client_with_its_base_url_as_default() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_default_stays_empty_for_a_base_url_off_the_pattern() {
+async fn the_default_stays_empty_for_a_base_url_off_the_pattern_or_built_in() {
+    // An instance left at the built-in base_url. On a user's machine, that
+    // address names the user's own machine.
+    let built_in = scrip::config::Config::default().base_url;
     for base in [
         "https://t.local/it's",
         "https://t.local/$(touch x)",
@@ -637,6 +642,7 @@ async fn the_default_stays_empty_for_a_base_url_off_the_pattern() {
         "https://t.local/a\nb",
         "http://[::1]:8080",
         "https://t.local:8080x",
+        built_in.as_str(),
     ] {
         let sv = serve(|c| c.base_url = base.into()).await;
         let (st, _, body) = get(sv.port, "/assets/scrip");
@@ -664,13 +670,67 @@ async fn a_banned_client_does_not_get_the_client() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_landing_page_shows_the_install_line() {
-    let sv = serve(|_| {}).await;
-    let (st, _, body) = get(sv.port, "/");
-    assert_eq!(st, 200);
-    let page = text(&body);
-    let line = "curl -o ~/.local/bin/scrip https://t.local/assets/scrip &amp;&amp; chmod +x ~/.local/bin/scrip";
-    assert!(page.contains(&format!("data-cmd=\"{line}\"")), "{page}");
-    assert!(!page.contains("| sh"), "a pipe into a shell: {page}");
+    let page = |port: u16| {
+        let (st, _, body) = get(port, "/");
+        assert_eq!(st, 200);
+        text(&body)
+    };
+    let install = |base: &str| {
+        format!("curl -fsS --create-dirs -o ~/.local/bin/scrip {base}/assets/scrip &amp;&amp; chmod +x ~/.local/bin/scrip")
+    };
+    let shown = |base: &str| {
+        format!("<span class=\"k\">curl</span> -fsS --create-dirs -o ~/.local/bin/scrip <span class=\"s\">{base}/assets/scrip</span> &amp;&amp; <span class=\"k\">chmod</span> +x ~/.local/bin/scrip</pre>")
+    };
+    let plain = "<p class=\"note\">Over plain HTTP, anyone on the way can change the script, so read it before you run it.</p>";
+    let usage = "<code>scrip rm &lt;link&gt;</code> deletes the paste.</p>";
+    let hides = "<p class=\"note\">A shell function named <code>scrip</code>, like the one above, hides the client.</p>";
+
+    for (base, over_http) in [
+        ("https://t.local", false),
+        ("https://paste.example.com:8443/p/a_b~c.d-e", false),
+        ("http://paste.example.com:8080", true),
+    ] {
+        let sv = serve(|c| c.base_url = base.into()).await;
+        let page = page(sv.port);
+        assert!(
+            page.contains(&format!("data-cmd=\"{}\"", install(base))),
+            "{base}: {page}"
+        );
+        assert!(page.contains(&shown(base)), "{base}: {page}");
+        assert!(page.contains("data-copy=\"x5\""), "{base}: {page}");
+        assert_eq!(page.contains(plain), over_http, "{base}: {page}");
+        assert!(page.contains(usage), "{base}: {page}");
+        assert!(page.contains(hides), "{base}: {page}");
+        assert!(!page.contains("<!--"), "{base}: a marker is left: {page}");
+        assert!(!page.contains("| sh"), "a pipe into a shell: {page}");
+    }
+
+    // A base_url that could end a shell word reaches no install line. The
+    // lines about the client go with it, and the rest of the page stays.
+    for base in [
+        "https://t.local/it's",
+        "https://t.local/$(touch x)",
+        "http://t.local/a b",
+        "http://[::1]:8080",
+    ] {
+        let sv = serve(|c| c.base_url = base.into()).await;
+        let page = page(sv.port);
+        for gone in [
+            "assets/scrip",
+            "x5",
+            "scrip client",
+            "scrip rm",
+            plain,
+            hides,
+            "<!--",
+        ] {
+            assert!(!page.contains(gone), "{base:?}: {gone:?} in {page}");
+        }
+        assert!(
+            page.contains("Without it, scrip answers after 5 s of silence.</p>\n    </section>"),
+            "{base:?}: {page}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -750,13 +810,13 @@ async fn rm_by_link_or_slug_deletes_the_paste_and_its_line() {
         assert_eq!(raw(sv.port, slug).0, 404, "{slug} is still there");
     };
 
-    deleted(user.run(&["rm", &urls[0]], b""), &ids[0]);
+    deleted(user.run(&["rm", &local(&urls[0], sv.port)], b""), &ids[0]);
     assert_eq!(slugs(&user), [ids[1].clone(), ids[2].clone()]);
     deleted(user.run(&["rm", &ids[1]], b""), &ids[1]);
     assert_eq!(slugs(&user), [ids[2].clone()]);
     // A link to a line range still names the paste.
     deleted(
-        user.run(&["rm", &format!("{}#L1-L2", urls[2])], b""),
+        user.run(&["rm", &format!("{}#L1-L2", local(&urls[2], sv.port))], b""),
         &ids[2],
     );
     assert!(slugs(&user).is_empty());
@@ -791,6 +851,125 @@ async fn rm_of_a_paste_already_gone_drops_its_line() {
         "{}",
         text(&o.stderr)
     );
+}
+
+/// Anyone can put a slug of yours behind a host of theirs, so `scrip rm`
+/// sends a token to the server in use and nowhere else. A link to another
+/// server, or to another spelling of the same one, stops it before the
+/// token file is read.
+#[test]
+fn rm_sends_the_token_only_to_the_server_in_use() {
+    if skip("rm_sends_the_token_only_to_the_server_in_use") {
+        return;
+    }
+    let ours = FakeServer::new(200, b"deleted\n".to_vec());
+    let theirs = FakeServer::new(200, b"deleted\n".to_vec());
+    let (o, t) = (ours.url(), theirs.url());
+    let mut user = User::new(ours.port);
+    let seed = format!("keep1 {TOKEN} {far}\nabcd1234 {TOKEN} {far}\n", far = far());
+    let seeded = user.seed(&seed);
+    let key = format!("AGE-SECRET-KEY-1{}", "Q".repeat(58));
+    let localhost = o.replace("127.0.0.1", "localhost");
+    let https = o.replace("http://", "https://");
+    for (link, there) in [
+        (format!("{t}/abcd1234"), t.clone()),
+        (format!("{t}/raw/abcd1234"), t.clone()),
+        (format!("{t}/abcd1234/?lang=rust#{key}"), t.clone()),
+        ("https://t.local/abcd1234".into(), "https://t.local".into()),
+        (format!("{localhost}/abcd1234"), localhost.clone()),
+        (format!("{https}/abcd1234"), https.clone()),
+        (format!("{o}/p/abcd1234"), format!("{o}/p")),
+    ] {
+        let err = one_error(&user.run(&["rm", &link], b""));
+        assert_eq!(
+            err,
+            format!(
+                "scrip: the delete token goes only to {o}, and this link is on {there}. \
+                 If you made the paste there, set SCRIP_URL={there}"
+            ),
+            "{link}"
+        );
+        assert_eq!(ours.hits() + theirs.hits(), 0, "{link}");
+        assert_eq!(std::fs::read(user.tokens()).unwrap(), seeded, "{link}");
+        assert_eq!(entries(&user.folder()), ["tokens"], "{link}");
+    }
+
+    // A link on the server in use, in any of its forms, and a bare slug send
+    // the token there.
+    for arg in [
+        format!("{o}/abcd1234"),
+        format!("{o}/raw/abcd1234/"),
+        format!("{o}/abcd1234?lang=rust#{key}"),
+        "abcd1234".into(),
+    ] {
+        user.seed(&seed);
+        let out = user.run(&["rm", &arg], b"");
+        assert!(
+            out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+            "{arg}: {out:?}"
+        );
+        assert_eq!(slugs(&user), ["keep1"], "{arg}");
+        let sent = text(&ours.requests().pop().unwrap());
+        assert!(sent.starts_with("DELETE /abcd1234 HTTP/1.1\r\n"), "{sent}");
+        assert!(
+            sent.contains(&format!("\r\nX-Delete-Token: {TOKEN}\r\n")),
+            "{sent}"
+        );
+    }
+    assert_eq!(ours.hits(), 4);
+
+    // A path in SCRIP_URL is part of the server too.
+    user.url = Some(format!("{o}/p"));
+    user.seed(&seed);
+    let err = one_error(&user.run(&["rm", &format!("{o}/abcd1234")], b""));
+    let refusal = format!("goes only to {o}/p, and this link is on {o}.");
+    assert!(err.contains(&refusal), "{err}");
+    assert_eq!(ours.hits(), 4);
+    let out = user.run(&["rm", &format!("{o}/p/abcd1234")], b"");
+    assert!(out.status.success(), "{out:?}");
+    let sent = text(&ours.requests().pop().unwrap());
+    assert!(
+        sent.starts_with("DELETE /p/abcd1234 HTTP/1.1\r\n"),
+        "{sent}"
+    );
+    assert_eq!(theirs.hits(), 0);
+}
+
+/// SCRIP_URL may end in a slash. Pastes and their links come out as without
+/// it, and scrip rm takes the same links.
+#[tokio::test(flavor = "multi_thread")]
+async fn scrip_url_may_end_in_a_slash() {
+    if skip("scrip_url_may_end_in_a_slash") {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    let without = printed_url(&user.run(&[], b"without\n"));
+    user.url = Some(format!("http://127.0.0.1:{}/", sv.port));
+    let with: Vec<String> = (0..3)
+        .map(|i| printed_url(&user.run(&[], format!("with {i}\n").as_bytes())))
+        .collect();
+    for url in with.iter().chain([&without]) {
+        assert_eq!(url, &format!("https://t.local/{}", slug_of(url)));
+        assert_eq!(raw(sv.port, &slug_of(url)).0, 200, "{url}");
+    }
+    for (arg, url) in [
+        (local(&without, sv.port), &without),
+        (local(&with[0], sv.port) + "/", &with[0]),
+        (slug_of(&with[1]), &with[1]),
+        (
+            format!("http://127.0.0.1:{}/raw/{}", sv.port, slug_of(&with[2])),
+            &with[2],
+        ),
+    ] {
+        let o = user.run(&["rm", &arg], b"");
+        assert!(
+            o.status.success() && o.stdout.is_empty() && o.stderr.is_empty(),
+            "{arg}: {o:?}"
+        );
+        assert_eq!(raw(sv.port, &slug_of(url)).0, 404, "{arg}");
+    }
+    assert!(slugs(&user).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -861,6 +1040,124 @@ async fn an_expired_line_is_dropped_on_the_next_run() {
     assert_eq!(slugs(&user), ["keep1".to_string(), slug]);
 }
 
+/// A line of the token file in any shape other than the one this script
+/// writes is used for nothing and dropped by the next rewrite. It runs
+/// nothing, and none of its bytes reaches stdout, stderr or a request.
+#[test]
+fn a_hostile_token_file_runs_nothing_and_loses_its_bad_lines() {
+    const KEEP1: &str = "1111aaaa1111aaaa1111aaaa1111aaaa";
+    const KEEP2: &str = "2222bbbb2222bbbb2222bbbb2222bbbb";
+    const BAD: &str = "3333cccc3333cccc3333cccc3333cccc";
+    if skip("a_hostile_token_file_runs_nothing_and_loses_its_bad_lines") {
+        return;
+    }
+    let far = far();
+    let fake = FakeServer::new(
+        200,
+        reply(&[
+            "https://t.local/abcd1234".into(),
+            "https://t.local/raw/abcd1234".into(),
+            TOKEN.into(),
+            far.to_string(),
+        ]),
+    );
+    let user = User::new(fake.port);
+    let marker = user.dir.path().join("ran");
+    let m = marker.display();
+    let bad = [
+        format!("$(touch {m}) {BAD} {far}"),
+        format!("keep3 $(touch${{IFS}}{m}) {far}"),
+        format!("`touch {m}` {BAD} {far}"),
+        format!("keep3 {BAD} `touch${{IFS}}{m}`"),
+        format!("keep3;touch {m} {BAD} {far}"),
+        format!("keep3 {BAD} {far};touch${{IFS}}{m}"),
+        format!("keep3 {BAD} {far} {}", "x".repeat(100_000)),
+        format!("{} {BAD} {far}", "y".repeat(100_000)),
+        format!("keep3 {BAD} {far} too many"),
+        format!("ke/ep3 {BAD} {far}"),
+        format!("keep3 {} {far}", "g".repeat(32)),
+        format!("keep3 {} {far}", BAD.to_uppercase()),
+        // Read without -r, the backslash would join keep2's line to this one.
+        format!("keep3 {BAD} {far}\\"),
+    ];
+    let hostile = format!(
+        "keep1 {KEEP1} {far}\n{}\nkeep2 {KEEP2} {far}\n",
+        bad.join("\n")
+    );
+    // Bytes that only the bad lines have.
+    let upper = BAD.to_uppercase();
+    let traces = [
+        "touch",
+        "xxxxxxxxxx",
+        "yyyyyyyyyy",
+        "too many",
+        "ke/ep3",
+        "gggggggggg",
+        BAD,
+        &upper,
+    ];
+    let clean = |what: &str, bytes: &[u8]| {
+        for t in traces {
+            assert!(!holds(bytes, t.as_bytes()), "{t:?} in {what}");
+        }
+    };
+
+    let seeded = user.seed(&hostile);
+    let o = user.run(&[], b"a paste\n");
+    assert_eq!(printed_url(&o), "https://t.local/abcd1234");
+    clean(
+        "the output of a paste",
+        &[&o.stdout[..], &o.stderr].concat(),
+    );
+    assert_eq!(
+        std::fs::read_to_string(user.tokens()).unwrap(),
+        format!("keep1 {KEEP1} {far}\nkeep2 {KEEP2} {far}\nabcd1234 {TOKEN} {far}\n")
+    );
+
+    user.seed(&hostile);
+    let o = user.run(&["rm", "keep1"], b"");
+    assert!(
+        o.status.success() && o.stdout.is_empty() && o.stderr.is_empty(),
+        "{o:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(user.tokens()).unwrap(),
+        format!("keep2 {KEEP2} {far}\n")
+    );
+    let sent = fake.requests().pop().unwrap();
+    assert!(
+        sent.starts_with(b"DELETE /keep1 HTTP/1.1\r\n"),
+        "{}",
+        text(&sent)
+    );
+    assert!(holds(
+        &sent,
+        format!("\r\nX-Delete-Token: {KEEP1}\r\n").as_bytes()
+    ));
+
+    // Only bad lines name keep3, so it has no token, and the failed run
+    // leaves the file as it was.
+    user.seed(&hostile);
+    let o = user.run(&["rm", "keep3"], b"");
+    clean("the output of rm", &o.stderr);
+    assert_eq!(
+        one_error(&o),
+        format!(
+            "scrip: no delete token for keep3 in {}",
+            user.tokens().display()
+        )
+    );
+    assert_eq!(std::fs::read(user.tokens()).unwrap(), seeded);
+
+    assert!(!marker.exists(), "a line of the token file ran");
+    assert_eq!(fake.hits(), 2);
+    for req in fake.requests() {
+        clean("a request", &req);
+        assert!(!holds(&req, b"keep3") && !holds(&req, KEEP2.as_bytes()));
+    }
+    assert_eq!(entries(&user.folder()), ["tokens"]);
+}
+
 #[test]
 fn a_fake_reply_cannot_run_anything() {
     if skip("a_fake_reply_cannot_run_anything") {
@@ -924,6 +1221,72 @@ fn a_fake_reply_cannot_run_anything() {
     assert_eq!(slugs(&user), ["keep1", "abcd1234"]);
 }
 
+/// curl reads ~/.curlrc unless -q comes first, and a .curlrc can add a
+/// request, a header or a proxy, or send the reply to a file. Every curl of
+/// the script starts with -q, so a paste, rm and get send the same requests
+/// with one.
+#[test]
+fn a_curlrc_changes_no_request() {
+    if skip("a_curlrc_changes_no_request") {
+        return;
+    }
+    let answer = reply(&[
+        "https://t.local/abcd1234".into(),
+        "https://t.local/raw/abcd1234".into(),
+        TOKEN.into(),
+        far().to_string(),
+    ]);
+    let ours = FakeServer::new(200, answer.clone());
+    let elsewhere = FakeServer::new(200, answer.clone());
+    let user = User::new(ours.port);
+    let written = user.dir.path().join("written");
+    std::fs::write(
+        user.home().join(".curlrc"),
+        format!(
+            "url = \"{e}/stolen\"\nheader = \"X-From-Curlrc: 1\"\n\
+             output = \"{w}\"\nproxy = \"{e}\"\n",
+            e = elsewhere.url(),
+            w = written.display()
+        ),
+    )
+    .unwrap();
+
+    let link = format!("{}/abcd1234", ours.url());
+    assert_eq!(
+        printed_url(&user.run(&[], b"a paste\n")),
+        "https://t.local/abcd1234"
+    );
+    let o = user.run(&["get", &link], b"");
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert_eq!(o.stdout, answer);
+    let o = user.run(&["rm", &link], b"");
+    assert!(
+        o.status.success() && o.stdout.is_empty() && o.stderr.is_empty(),
+        "{o:?}"
+    );
+    assert!(slugs(&user).is_empty());
+
+    assert_eq!(elsewhere.hits(), 0, "a request went where the .curlrc says");
+    assert!(!written.exists(), "curl wrote where the .curlrc says");
+    let sent: Vec<String> = ours.requests().iter().map(|r| text(r)).collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(sent[0].starts_with("POST / HTTP/1.1\r\n"), "{}", sent[0]);
+    assert!(sent[0].ends_with("\r\n\r\na paste\n"), "{}", sent[0]);
+    assert!(
+        sent[1].starts_with("GET /raw/abcd1234 HTTP/1.1\r\n"),
+        "{}",
+        sent[1]
+    );
+    assert!(
+        sent[2].starts_with("DELETE /abcd1234 HTTP/1.1\r\n"),
+        "{}",
+        sent[2]
+    );
+    for s in &sent {
+        assert!(!s.contains("X-From-Curlrc") && !s.contains("stolen"), "{s}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_command_line_carries_a_token() {
     if skip("no_command_line_carries_a_token") {
@@ -974,9 +1337,15 @@ async fn no_command_line_carries_a_token() {
         );
     }
 
-    assert!(user.run(&["rm", &first], b"").status.success());
+    assert!(user
+        .run(&["rm", &local(&first, sv.port)], b"")
+        .status
+        .success());
     assert!(sv.ctx.store.delete_paste(&slug_of(&second)).unwrap());
-    assert!(user.run(&["rm", &second], b"").status.success());
+    assert!(user
+        .run(&["rm", &local(&second, sv.port)], b"")
+        .status
+        .success());
     let argv = std::fs::read_to_string(&log).unwrap();
     assert_eq!(
         argv.lines().filter(|a| a.starts_with("curl ")).count(),
@@ -1156,7 +1525,7 @@ fn no_program_gets_a_token_or_a_link_in_its_environment() {
     let run = |args: &[&str], input: &[u8]| {
         let mut cmd = user.command(Path::new(SCRIPT_PATH), args);
         for name in [
-            "key", "made", "frag", "line", "bare", "token", "unsaved", "kept", "url", "slug",
+            "key", "made", "frag", "line", "bare", "at", "token", "unsaved", "kept", "url", "slug",
             "out", "reply", "fields", "to", "s", "t", "e", "rest",
         ] {
             cmd.env(name, "dummy");
@@ -1197,14 +1566,14 @@ fn no_program_gets_a_token_or_a_link_in_its_environment() {
         "a paste from standard input",
         &["curl", "sed", "cat", "date", "mkdir", "mv", "rmdir"],
     ));
-    let o = run(&["rm", &url], b"");
+    let link = format!("{}/{SLUG}", fake.url());
+    let o = run(&["rm", &link], b"");
     assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
     assert_eq!(slugs(&user), ["keep1"]);
     leaks.extend(check(
         "rm",
         &["curl", "date", "mkdir", "cat", "mv", "rmdir"],
     ));
-    let link = format!("{}/{SLUG}", fake.url());
     let o = run(&["get", &link], b"");
     assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
     assert_eq!(o.stdout, body);
@@ -1474,6 +1843,32 @@ async fn tokens_go_under_home_without_an_absolute_xdg_state_home() {
     }
 }
 
+/// A state folder that exists with mode 755, made by hand or by another
+/// program, is private after one run: a paste, get or rm.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_folder_of_mode_755_is_700_after_one_run() {
+    if skip("a_state_folder_of_mode_755_is_700_after_one_run") {
+        return;
+    }
+    let sv = server().await;
+    let user = User::new(sv.port);
+    let open = |user: &User| {
+        std::fs::set_permissions(user.folder(), Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mode(&user.folder()), 0o755);
+    };
+    std::fs::create_dir_all(user.folder()).unwrap();
+    open(&user);
+    let url = printed_url(&user.run(&[], b"x\n"));
+    assert_eq!(mode(&user.folder()), 0o700, "after a paste");
+    open(&user);
+    let o = user.run(&["get", &local(&url, sv.port)], b"");
+    assert_eq!(o.stdout, b"x\n", "{o:?}");
+    assert_eq!(mode(&user.folder()), 0o700, "after get");
+    open(&user);
+    assert!(user.run(&["rm", &slug_of(&url)], b"").status.success());
+    assert_eq!(mode(&user.folder()), 0o700, "after rm");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn usage_and_refused_arguments() {
     if skip("usage_and_refused_arguments") {
@@ -1494,6 +1889,7 @@ async fn usage_and_refused_arguments() {
     );
     for line in [
         "Set SCRIP_URL to the address of the scrip server.",
+        "takes the slug, or a link on the server that scrip pastes to.",
         "  -e      encrypt with age, and put the key in the link after #\n",
         "Whoever has the whole link of an encrypted paste can read it.",
     ] {
@@ -1573,7 +1969,12 @@ async fn the_served_client_pastes_to_its_own_server_by_default() {
     let bytes = b"hello from the served client\n";
     let url = printed_url(&user.run_script(&script, &[], bytes));
     assert_eq!(raw(target.port, &slug_of(&url)), (200, bytes.to_vec()));
-    let o = user.run_script(&script, &["rm", &url], b"");
+    // The link names the target's base_url, so scrip rm takes only the one
+    // with the address the script pastes to.
+    let err = one_error(&user.run_script(&script, &["rm", &url], b""));
+    let ours = format!("goes only to http://127.0.0.1:{},", target.port);
+    assert!(err.contains(&ours), "{err}");
+    let o = user.run_script(&script, &["rm", &local(&url, target.port)], b"");
     assert!(o.status.success(), "{}", text(&o.stderr));
     assert_eq!(raw(target.port, &slug_of(&url)).0, 404);
 }
@@ -1946,7 +2347,10 @@ async fn without_age_plain_pastes_work_and_encrypted_ones_are_refused() {
     let o = user.run(&["get", &local(&url, sv.port)], b"");
     assert_eq!(o.stdout, b"plain\n", "{o:?}");
     assert!(user.run(&["-h"], b"").status.success());
-    assert!(user.run(&["rm", &url], b"").status.success());
+    assert!(user
+        .run(&["rm", &local(&url, sv.port)], b"")
+        .status
+        .success());
     assert_eq!(raw(sv.port, &slug_of(&url)).0, 404);
 
     let good = [
@@ -2116,9 +2520,10 @@ async fn the_key_never_reaches_a_server() {
     }
 }
 
+/// `scrip rm` takes its links apart with the same code as `scrip get`.
 #[tokio::test(flavor = "multi_thread")]
-async fn get_refuses_a_link_off_the_pattern_before_any_request() {
-    if skip("get_refuses_a_link_off_the_pattern_before_any_request") {
+async fn get_and_rm_refuse_a_link_off_the_pattern_before_any_request() {
+    if skip("get_and_rm_refuse_a_link_off_the_pattern_before_any_request") {
         return;
     }
     let fake = FakeServer::new(200, b"asked\n".to_vec());
@@ -2146,15 +2551,19 @@ async fn get_refuses_a_link_off_the_pattern_before_any_request() {
         s.replace("http://", "") + "/abcd",
     ] {
         for link in [link.clone(), format!("{link}#{key}")] {
-            let err = one_error(&user.run(&["get", &link], b""));
-            assert_eq!(err, "scrip: not a paste link or slug", "{link:?}");
+            for cmd in ["get", "rm"] {
+                let err = one_error(&user.run(&[cmd, &link], b""));
+                assert_eq!(err, "scrip: not a paste link or slug", "{cmd} {link:?}");
+            }
         }
     }
     assert_eq!(fake.hits(), 0);
     // A bare slug needs SCRIP_URL, or the server's own address.
     user.url = None;
-    let err = one_error(&user.run(&["get", "abcd"], b""));
-    assert!(err.starts_with("scrip: set SCRIP_URL"), "{err}");
+    for cmd in ["get", "rm"] {
+        let err = one_error(&user.run(&[cmd, "abcd"], b""));
+        assert!(err.starts_with("scrip: set SCRIP_URL"), "{cmd}: {err}");
+    }
     assert_eq!(fake.hits(), 0);
     assert!(!user.folder().exists());
 }

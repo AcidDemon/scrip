@@ -496,10 +496,18 @@ async fn landing(State(ctx): State<Arc<Ctx>>) -> Response {
         .public_tcp_port
         .or_else(|| c.listen_tcp.first().map(SocketAddr::port))
         .unwrap_or_default();
+    // The install line puts base_url into a shell command, so the client's
+    // part of the page needs a base_url that cannot end a shell word. Over
+    // plain HTTP, anyone on the way can change the script it fetches.
+    let page = part(
+        LANDING,
+        "client",
+        crate::config::base_url_is_shell_safe(&c.base_url),
+    );
+    let page = part(&page, "plain-http", c.base_url.starts_with("http://"));
     html(
         StatusCode::OK,
-        LANDING
-            .replace("{base_url}", &c.base_url)
+        page.replace("{base_url}", &c.base_url)
             .replace("{host}", base_host(&c.base_url))
             .replace("{tcp_port}", &tcp_port.to_string())
             .replace("{idle_timeout_secs}", &c.idle_timeout_secs.to_string())
@@ -541,12 +549,30 @@ async fn landing(State(ctx): State<Arc<Ctx>>) -> Response {
     )
 }
 
+/// `page` with the part between the markers `<!--name-->` and
+/// `<!--/name-->`, or without it, and without the markers either way. In
+/// index.html each marker ends a line, so a part that is cut leaves no
+/// empty line.
+fn part(page: &str, name: &str, keep: bool) -> String {
+    let (open, close) = (format!("<!--{name}-->"), format!("<!--/{name}-->"));
+    let Some((before, rest)) = page.split_once(&open) else {
+        return page.to_string();
+    };
+    let Some((inner, after)) = rest.split_once(&close) else {
+        return page.to_string();
+    };
+    format!("{before}{}{after}", if keep { inner } else { "" })
+}
+
 /// The command line client with this instance's address as its default
 /// server. The address goes between single quotes in a shell script, so it
 /// is written only when `base_url_is_shell_safe` rules out every character
-/// that could end them.
+/// that could end them. An instance left at `DEFAULT_BASE_URL` writes none
+/// either.
 fn client_script(base_url: &str) -> String {
-    if !crate::config::base_url_is_shell_safe(base_url) {
+    if base_url == crate::config::DEFAULT_BASE_URL
+        || !crate::config::base_url_is_shell_safe(base_url)
+    {
         return CLIENT.to_string();
     }
     CLIENT.replacen(
