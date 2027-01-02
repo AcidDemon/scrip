@@ -289,7 +289,10 @@ then cannot be decrypted, with a wrong key or without age for example, scrip
 keeps the armour next to the token file, in `kept/<slug>.age`
 (`~/.local/state/scrip/kept/` by default) with mode 600, and says so on
 stderr. `age -d` with the right key reads it from there. scrip also keeps the
-armour when `head` or a pager stops reading before the end.
+armour when `head` or a pager closes the pipe while age is still writing.
+With a paste that fits in the pipe, usually 64 KiB on Linux, age has written
+all of it by then, so the paste is gone even if `head` or the pager showed
+only part of it.
 
 ## Encryption at rest
 

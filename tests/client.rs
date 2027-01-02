@@ -1915,6 +1915,62 @@ async fn a_run_cut_short_leaves_no_folder_behind() {
     assert_eq!(slugs(&user), [slug_of(&url)], "a run cut short pasted");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_name_unfit_for_a_folder_name_becomes_unknown() {
+    if skip_age("a_host_name_unfit_for_a_folder_name_becomes_unknown") {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    std::fs::create_dir_all(user.folder()).unwrap();
+    std::fs::set_permissions(user.folder(), Permissions::from_mode(0o700)).unwrap();
+    // uname is a shim that prints the name of each case, or fails.
+    let shims = user.dir.path().join("shims");
+    std::fs::create_dir(&shims).unwrap();
+    let mut path = OsString::from(&shims);
+    path.push(":");
+    path.push(&user.path);
+    user.path = path;
+    let long = "a".repeat(64);
+    let cases = [
+        ("printf '%s\\n' a/b".to_string(), "unknown"),
+        ("printf '%s\\n' '*'".to_string(), "unknown"),
+        (format!("printf '%s\\n' {long}a"), "unknown"),
+        ("exit 1".to_string(), "unknown"),
+        (format!("printf '%s\\n' {long}"), long.as_str()),
+    ];
+    for (uname, host) in &cases {
+        let shim = shims.join("uname");
+        std::fs::write(&shim, format!("#!/bin/sh\n{uname}\n")).unwrap();
+        std::fs::set_permissions(&shim, Permissions::from_mode(0o755)).unwrap();
+        // -e makes its folder before age waits for the end of the paste.
+        let mut run = user
+            .command(Path::new(SCRIPT_PATH), &["-e"])
+            .spawn()
+            .unwrap();
+        let mut stdin = run.stdin.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let made = loop {
+            let mut names = entries(&user.folder());
+            names.retain(|n| n.starts_with("run."));
+            if !names.is_empty() {
+                break names;
+            }
+            if run.try_wait().unwrap().is_some() {
+                panic!("uname {uname:?}: no folder, {:?}", finish(run));
+            }
+            assert!(Instant::now() < deadline, "uname {uname:?}: no folder");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let want = format!("run.{host}.{}", run.id());
+        assert_eq!(made, [want], "uname {uname:?}");
+        stdin.write_all(b"odd host\n").unwrap();
+        drop(stdin);
+        printed_link(&finish(run));
+        assert_eq!(entries(&user.folder()), ["tokens"], "uname {uname:?}");
+    }
+}
+
 /// The files under `dir`, at any depth, that hold `needle`.
 fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
     let mut found = Vec::new();
