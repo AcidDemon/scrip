@@ -512,10 +512,19 @@ the address and press Enter, and copy, `y` and a button next to the address
 put the whole address on the clipboard, not a command line. `scrip get`
 without an argument reads the link from standard input, while an argument
 would put the key in the shell history and, as long as `scrip get` runs, in
-the process list. In the copied address, every character outside those
-RFC 3986 allows is percent-encoded, and so are `'` and `!`, so a reader who
-puts it between single quotes anyway cannot be led out of them in sh, fish
-or csh. A fragment that starts with `AGE-SECRET-KEY-`, in any letter case,
+the process list. Readers paste the address after `scrip get` on the
+command line anyway, as the client's usage line and habit teach, so the
+copy is made safe there unquoted. The whole address is the page's origin,
+path and fragment, without the query: `scrip get` ignores it, a crafted
+link can carry a command in it, and percent-encoding its `?` would move it
+into the path. Every character outside `A-Z a-z 0-9 - . _ ~ : / # %` is
+percent-encoded, a command put after the key included, so nothing in the
+copy can run a command or read a variable, and at the prompt of sh, bash,
+zsh, fish and csh it is one word. What `scrip get` accepts keeps its
+meaning, since its servers, slugs and keys use only those characters. zsh
+with `EXTENDED_GLOB` takes `#` for a pattern and refuses the word, and csh
+reads `#` as a comment outside its prompt; neither runs anything. A
+fragment that starts with `AGE-SECRET-KEY-`, in any letter case,
 claims a key. That is the test `scrip get` makes, and it stops before its
 request when the claimed key is not whole. On the page, such a fragment is
 cut after the key's prefix, so a screenshot does not carry the key. The

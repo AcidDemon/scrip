@@ -1,7 +1,10 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
-const { isArmour, claimsKey, shellAddress, shownAddress } = require("../../assets/view.js");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { isArmour, claimsKey, copiedAddress, shownAddress } = require("../../assets/view.js");
 const { openPaste, ORIGIN } = require("./stub-page.js");
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -47,6 +50,9 @@ const CLASSIC = "AGE-SECRET-KEY-1" + keyData(3);
 const PQ = "AGE-SECRET-KEY-PQ-1" + keyData(11);
 
 const addressFor = (hash, search = "") => `${ORIGIN}/abc${search}${hash}`;
+// What copy gives for the address with hash on the stub page: no query, and
+// & percent-encoded, the one character in these fragments that needs it.
+const copyFor = (hash) => addressFor(hash.replace(/&/g, "%26"));
 // What is left of a fragment after the part of a key that the page shows.
 const keyDataOf = (hash) => hash.slice(1).replace(/^AGE-SECRET-KEY-(?:PQ-1|1)?/i, "");
 const shownLine = (page) => page.elements.c.querySelector(".address");
@@ -255,8 +261,6 @@ test("copy gives the whole address and nothing else, and the page cuts the key s
   for (const [hash, shownHash, claim] of cases) {
     const what = hash.slice(0, 24) || "no fragment";
     const page = await openPaste({ body: ARMOUR, hash });
-    const address = addressFor(hash);
-    assert.equal(shellAddress(address), address, `${what}: nothing to encode`);
     const shown = addressFor(shownHash);
     assert.equal(shownLine(page).textContent, shown, what);
     const paras = [WHAT, HOW, shown + " copy"];
@@ -266,7 +270,7 @@ test("copy gives the whole address and nothing else, and the page cuts the key s
     page.elements.copy.click();
     lineButton(page).click();
     await settle();
-    assertAddressCopied(page, address, 3, what);
+    assertAddressCopied(page, copyFor(hash), 3, what);
     assertNoKeyOnPage(page, keyDataOf(hash), what);
     assertFragmentKept(page, hash, what);
   }
@@ -281,9 +285,10 @@ test("download saves the fetched armour as <slug>.age", async () => {
   assert.equal(page.downloads.length, 2);
   for (const blob of page.downloads) assert.equal(await blob.text(), ARMOUR);
   assert.deepEqual(page.copied, []);
+  assert.equal(shownLine(page).textContent, addressFor("#AGE-SECRET-KEY-1…"), "no query shows");
   page.press("y");
   await settle();
-  assertAddressCopied(page, addressFor("#" + CLASSIC, "?lang=python"), 1, "download");
+  assertAddressCopied(page, copyFor("#" + CLASSIC), 1, "no query in the copy");
   assertFragmentKept(page, "#" + CLASSIC, "download");
 });
 
@@ -363,7 +368,7 @@ test("a burn paste whose address claims a key is not read, and nothing reads it"
     assert.equal(page.elements.facts.textContent, "", `${what}: nothing was read to measure`);
     for (const k of ["y", "d", "r"]) page.press(k);
     await settle();
-    assertAddressCopied(page, addressFor(hash), 1, `${what}: y`);
+    assertAddressCopied(page, copyFor(hash), 1, `${what}: y`);
     assert.deepEqual(page.downloadNames, [], `${what}: d has nothing to save`);
     await touchEverything(page);
     assert.deepEqual(page.fetches, [], what);
@@ -371,7 +376,7 @@ test("a burn paste whose address claims a key is not read, and nothing reads it"
     page.copied.length = 0;
     lineButton(page).click();
     await settle();
-    assertAddressCopied(page, addressFor(hash), 1, `${what}: the button`);
+    assertAddressCopied(page, copyFor(hash), 1, `${what}: the button`);
     assertNoKeyOnPage(page, keyDataOf(hash), what);
     assertFragmentKept(page, hash, what);
   }
@@ -445,27 +450,70 @@ test("markup after the armour line stays text", async () => {
   for (const bit of ["<img", "onerror", "<b>", "bold", "<i>"]) assert.ok(!dump.includes(bit), bit);
 });
 
-test("a crafted address reads back whole, pasted where scrip get waits or between quotes", async () => {
-  const hashes = ["#';id;'", "#\\';id;'", "#'\\''", "#$(id)`id`", "#!!", "#a b\tc", '#"x"', "#%27"];
-  for (const hash of hashes) {
-    const address = shellAddress(ORIGIN + "/abc" + hash);
-    assert.match(address, /^[A-Za-z0-9\-._~:/?#[\]@$&()*+,;=%]*$/, hash);
-    // scrip get without an argument reads the link with read -r.
-    const read = execFileSync("sh", ["-c", 'read -r line; printf "%s\\n" "$line"'], {
-      input: address + "\n",
-      encoding: "utf8",
-    });
-    assert.equal(read, address + "\n", hash);
-    const out = execFileSync("sh", ["-c", `printf '%s\\n' '${address}'`], { encoding: "utf8" });
-    assert.equal(out, address + "\n", hash);
-    const page = await openPaste({ body: ARMOUR, hash });
-    page.press("y");
-    await settle();
-    assertAddressCopied(page, address, 1, hash);
+test("a crafted address copies as one shell word that runs nothing, the same from the button, copy and y", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "scrip-e2e-"));
+  const trace = path.join(dir, "ran");
+  const keyed = ORIGIN + "/abc#" + CLASSIC;
+  // A command in the query, and one right after a whole key: either ran
+  // when the copied address went unquoted after scrip get.
+  const attacks = [
+    ["?;touch${IFS}ran;", "#" + CLASSIC, keyed],
+    ["", "#" + CLASSIC + "&touch${IFS}ran", keyed + "%26touch%24%7BIFS%7Dran"],
+  ];
+  // query, part after "#", and what copy gives where the case names it
+  const cases = [
+    ["", "#';id;'", ORIGIN + "/abc#%27%3Bid%3B%27"],
+    ...["#\\';id;'", "#'\\''", "#$(id)`id`", "#!!", "#a b\tc", '#"x"'].map((hash) => ["", hash]),
+    ["", "#%27", ORIGIN + "/abc#%27"],
+    ...attacks,
+    // After a whole key: every printable ASCII character outside
+    // A-Z a-z 0-9 - . _ ~ : / # %, space and tab, which copy encodes, and
+    // ~ and %25, which it keeps.
+    [
+      "",
+      "#" + CLASSIC + "!\"$&'()*+,;<=>?@[\\]^`{|} \t~%25",
+      keyed + "%21%22%24%26%27%28%29%2A%2B%2C%3B%3C%3D%3E%3F%40%5B%5C%5D%5E%60%7B%7C%7D%20%09~%25",
+    ],
+    ["?lang=python", "#" + CLASSIC, keyed],
+  ];
+  try {
+    for (const [search, hash, expected] of cases) {
+      const what = JSON.stringify(search + hash);
+      const page = await openPaste({ body: ARMOUR, search, hash });
+      lineButton(page).click();
+      page.elements.copy.click();
+      page.press("y");
+      await settle();
+      const copy = copiedAddress({ origin: ORIGIN, pathname: "/abc", search, hash });
+      if (expected) assert.equal(copy, expected, what);
+      assertAddressCopied(page, copy, 3, what);
+      assert.match(copy, /^[A-Za-z0-9\-._~:/#%]*$/, what);
+      assert.doesNotMatch(copy, /[;&|$()*?[\]{}<>!'"`\\=^\s]/, what);
+      for (const shell of ["sh", "bash"]) {
+        const words = execFileSync(shell, ["-c", `set -- ${copy}; echo $#`], { cwd: dir, encoding: "utf8" });
+        assert.equal(words, "1\n", `${what}: words in ${shell}`);
+        // scrip get without an argument reads the link with read -r.
+        const read = execFileSync(shell, ["-c", 'read -r line; printf "%s\\n" "$line"'], {
+          input: copy + "\n",
+          encoding: "utf8",
+        });
+        assert.equal(read, copy + "\n", `${what}: read -r in ${shell}`);
+      }
+      assert.equal(fs.existsSync(trace), false, `${what}: the command ran`);
+    }
+    // Without the encoding, both attacks run their command.
+    for (const [search, hash] of attacks) {
+      execFileSync("sh", ["-c", `set -- ${ORIGIN}/abc${search}${hash}\nwait`], { cwd: dir, stdio: "ignore" });
+      assert.equal(fs.existsSync(trace), true, `${search}${hash}: the attack did not run unencoded`);
+      fs.rmSync(trace);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
-  assert.equal(shellAddress(ORIGIN + "/abc#';id;'"), ORIGIN + "/abc#%27;id;%27");
-  assert.equal(shellAddress("x!\\"), "x%21%5C");
-  assert.equal(shellAddress("\u00e9\ud83d\ude00"), "%EF%BF%BD%EF%BF%BD%EF%BF%BD");
+  const copied = (search, hash) => copiedAddress({ origin: ORIGIN, pathname: "/abc", search, hash });
+  assert.equal(copied("?x=1", "#x!\\"), ORIGIN + "/abc#x%21%5C");
+  assert.equal(copied("", "#\u00e9\ud83d\ude00"), ORIGIN + "/abc#%EF%BF%BD%EF%BF%BD%EF%BF%BD");
+  assert.equal(copied("", ""), ORIGIN + "/abc");
 });
 
 test("isArmour takes the armour line first, ended by \\n, \\r\\n or nothing", () => {

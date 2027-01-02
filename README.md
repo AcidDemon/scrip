@@ -148,7 +148,11 @@ you to run `scrip get` in a shell, paste the address of the page and press
 Enter: without an argument, `scrip get` reads the link from standard input,
 which keeps the key out of your shell history and the process list. The page
 shows the address with the key cut short, so a screenshot does not give it
-away, while the button next to it, copy and `y` copy the whole address.
+away, while the button next to it, copy and `y` copy it with the whole key.
+The copy leaves out the query, which `scrip get` ignores and a crafted link
+could use to carry a command, and percent-encodes every character outside
+`A-Z a-z 0-9 - . _ ~ : / # %`, so it stays one word that runs nothing, also
+after `scrip get` on the command line.
 Copying puts the key on the clipboard, where a clipboard manager or clipboard
 sync, such as Windows clipboard history or Apple's Universal Clipboard, can
 keep it. The browser keeps the link too, in its history and the sync of

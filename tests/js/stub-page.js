@@ -325,7 +325,7 @@ async function openPaste({
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
     },
-    location: { pathname: "/abc", search, hash, href: ORIGIN + "/abc" + search + hash },
+    location: { origin: ORIGIN, pathname: "/abc", search, hash },
     history: {
       replaceState(state, title, url) {
         replaced.push(url);

@@ -119,13 +119,17 @@
     claimsKey: function (fragment) {
       return typeof fragment === "string" && /^AGE-SECRET-KEY-/i.test(fragment);
     },
-    // The address that copy puts on the clipboard. Every character outside
-    // those RFC 3986 allows, \ among them, is percent-encoded, and so are '
-    // and !: a reader who puts the address between single quotes anyway
-    // cannot be led out of them in sh, fish or csh. A key has none of them.
-    // location.href is ASCII; anything else becomes U+FFFD.
-    shellAddress: function (href) {
-      return String(href).replace(/[^A-Za-z0-9\-._~:/?#[\]@$&()*+,;=%]/g, function (ch) {
+    // The address that copy puts on the clipboard: origin, path and
+    // fragment of loc, without the query, which scrip get drops anyway.
+    // Every character outside A-Z a-z 0-9 - . _ ~ : / # % is
+    // percent-encoded. So nothing in the address can run a command or read
+    // a variable, quoted or not, and at the prompt of sh, bash, zsh, fish or
+    // csh with default options it is one word. An address that scrip get
+    // takes keeps its meaning: its server, slug and key use only these
+    // characters. location is ASCII; anything else becomes U+FFFD.
+    copiedAddress: function (loc) {
+      var address = [loc.origin, loc.pathname, loc.hash].join("");
+      return address.replace(/[^A-Za-z0-9\-._~:/#%]/g, function (ch) {
         var n = ch.charCodeAt(0);
         return n < 0x80 ? "%" + (n < 0x10 ? "0" : "") + n.toString(16).toUpperCase() : "%EF%BF%BD";
       });
@@ -335,9 +339,10 @@
   // the paste, "burn" on the page of a burn paste whose address claims a
   // key, which the page never reads. "" while no note shows.
   var e2e = "";
-  // What copy copies while the note shows: the whole address, the key
-  // included, to paste where scrip get waits for it. No command line, so
-  // the key stays out of the shell history. "" once the paste is gone.
+  // What copy copies while the note shows: the address as copiedAddress
+  // gives it, the whole key included, to paste where scrip get waits for
+  // it. No command line, so the key stays out of the shell history. ""
+  // once the paste is gone.
   var wholeAddress = "";
 
   var linesBtn = document.getElementById("linestoggle");
@@ -850,7 +855,7 @@
       if (expiry) parts.push(expiry);
       facts.textContent = parts.join(" · ");
     }
-    var address = lib.shellAddress(location.href);
+    var address = lib.copiedAddress(location);
     wholeAddress = e2e === "gone" ? "" : address;
     var paras = e2e === "gone" ? [E2E_GONE, E2E_SAVE] :
       [e2e === "burn" ? E2E_WHAT + " " + E2E_ONCE : E2E_WHAT, E2E_HOW, null];
