@@ -112,16 +112,18 @@
       var rest = text.slice(first.length);
       return rest === "" || rest.charAt(0) === "\n" || rest.slice(0, 2) === "\r\n";
     },
-    // Whether the part of an address after "#" is an age secret key and
-    // nothing else, classic or post-quantum: the test scrip get makes.
-    isKey: function (fragment) {
-      return typeof fragment === "string" && /^AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]{58}$/.test(fragment);
+    // Whether the part of an address after the first "#" claims an age
+    // secret key: it starts with AGE-SECRET-KEY-, in any letter case. scrip
+    // get makes the same test and stops before its request when the key is
+    // not whole, so a damaged key counts as one.
+    claimsKey: function (fragment) {
+      return typeof fragment === "string" && /^AGE-SECRET-KEY-/i.test(fragment);
     },
-    // An address to put between single quotes in a shell line. Every
-    // character outside those RFC 3986 allows, \ among them, is
-    // percent-encoded, and so are ' and !: a crafted link cannot leave the
-    // quotes in sh, fish or csh. A key has none of them. location.href is
-    // ASCII; anything else becomes U+FFFD.
+    // The address that copy puts on the clipboard. Every character outside
+    // those RFC 3986 allows, \ among them, is percent-encoded, and so are '
+    // and !: a reader who puts the address between single quotes anyway
+    // cannot be led out of them in sh, fish or csh. A key has none of them.
+    // location.href is ASCII; anything else becomes U+FFFD.
     shellAddress: function (href) {
       return String(href).replace(/[^A-Za-z0-9\-._~:/?#[\]@$&()*+,;=%]/g, function (ch) {
         var n = ch.charCodeAt(0);
@@ -330,12 +332,13 @@
 
   // Which note an end-to-end encrypted paste gets in place of its text:
   // "read" when the page read armour, "gone" when that read also deleted
-  // the paste, "burn" on the page of a burn paste whose address holds a
+  // the paste, "burn" on the page of a burn paste whose address claims a
   // key, which the page never reads. "" while no note shows.
   var e2e = "";
-  // What copy copies while the note shows: scrip get with the whole
-  // address, the key included. "" once the paste is gone.
-  var getLine = "";
+  // What copy copies while the note shows: the whole address, the key
+  // included, to paste where scrip get waits for it. No command line, so
+  // the key stays out of the shell history. "" once the paste is gone.
+  var wholeAddress = "";
 
   var linesBtn = document.getElementById("linestoggle");
   var linesOn = storageGet("scrip-lines") !== "off";
@@ -409,10 +412,10 @@
   }
 
   function doCopy() {
-    // While the note shows, copy takes its scrip get line. The page shows
+    // While the note shows, copy takes the whole address. The page shows
     // the key in it cut short, so "select and copy" would not help.
     if (e2e) {
-      if (getLine) copyText(getLine, copyBtn, "copy failed");
+      if (wholeAddress) copyText(wholeAddress, copyBtn, "copy failed");
       return;
     }
     // The paste picks its own colours, so it can draw text in the colour
@@ -817,12 +820,15 @@
   var E2E_WHAT = "This paste is end-to-end encrypted with age. " +
     "Neither the server nor this page can read it.";
   var E2E_ONCE = "It can be read once, and reading it here would delete it without showing it.";
-  var E2E_HOW = "Read it in a shell with scrip get and the address of this page:";
+  var E2E_HOW = "To read it, run scrip get in a shell, paste the address of this page " +
+    "and press Enter. Pasting the address after scrip get on the command line " +
+    "would put the key in your shell history.";
   var E2E_NO_KEY = "Without a key in the address, scrip get asks for the passphrase " +
     "or uses your own age or ssh key.";
   var E2E_GONE = "This paste is end-to-end encrypted with age. " +
     "Reading it here deleted it on the server, so scrip get can no longer fetch it.";
-  var E2E_SAVE = "Download it now, and read the file with age -d and the passphrase or your own key.";
+  var E2E_SAVE = "Download it now, before you close this page: only the page's memory " +
+    "still holds it. Read the file with age -d and the passphrase or your own key.";
 
   // Puts the note where the paste would go, with the bar that fits it,
   // and never the armour. Every sentence is fixed; the address is the one
@@ -845,11 +851,10 @@
       facts.textContent = parts.join(" · ");
     }
     var address = lib.shellAddress(location.href);
-    var line = "scrip get '" + address + "'";
-    getLine = e2e === "gone" ? "" : line;
+    wholeAddress = e2e === "gone" ? "" : address;
     var paras = e2e === "gone" ? [E2E_GONE, E2E_SAVE] :
       [e2e === "burn" ? E2E_WHAT + " " + E2E_ONCE : E2E_WHAT, E2E_HOW, null];
-    if (e2e === "read" && !lib.isKey(location.hash.slice(1))) paras.push(E2E_NO_KEY);
+    if (e2e === "read" && !lib.claimsKey(location.hash.slice(1))) paras.push(E2E_NO_KEY);
     c.className = "hljs";
     c.textContent = "";
     paras.forEach(function (text, i) {
@@ -858,17 +863,17 @@
         c.appendChild(document.createTextNode(text));
         return;
       }
-      // null stands for the line and its button.
-      var shownLine = document.createElement("span");
-      shownLine.className = "getline";
-      shownLine.textContent = "scrip get '" + lib.shownAddress(address) + "'";
+      // null stands for the address and its button.
+      var addr = document.createElement("span");
+      addr.className = "address";
+      addr.textContent = lib.shownAddress(address);
       var btn = document.createElement("button");
       btn.type = "button";
       btn.className = "getcopy";
-      btn.title = "copy the whole line";
+      btn.title = "copy the whole address";
       btn.textContent = "copy";
-      btn.addEventListener("click", function () { copyText(line, btn, "copy failed"); });
-      c.appendChild(shownLine);
+      btn.addEventListener("click", function () { copyText(address, btn, "copy failed"); });
+      c.appendChild(addr);
       c.appendChild(document.createTextNode(" "));
       c.appendChild(btn);
     });
@@ -935,7 +940,7 @@
 
   document.addEventListener("keydown", function (e) {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    // A burn page with a key waits for good, and y copies its scrip get line.
+    // A burn page with a key waits for good, and y copies its address.
     if (waiting && !(e2e && e.key === "y")) return;
     var t = e.target.tagName;
     if (t === "INPUT" || t === "SELECT" || t === "TEXTAREA") return;
@@ -991,10 +996,11 @@
       });
   }
 
-  if (burn && lib.isKey(location.hash.slice(1))) {
+  if (burn && lib.claimsKey(location.hash.slice(1))) {
     // A link with a key is what scrip -e makes. Reading the paste here
     // would delete it and show only armour, so the page offers no read
-    // and fetches nothing.
+    // and fetches nothing. A key cut short or damaged counts as well, as
+    // in scrip get, so the paste waits for a link with the whole key.
     e2e = "burn";
     showNote();
   } else if (burn) {

@@ -507,25 +507,32 @@ ended by `\n`, `\r\n` or the end of the paste, is age armour, and view.js
 shows a note in its place. The armour reaches neither the DOM nor
 highlight.js nor ansi.js, and `render` returns at once while the note shows.
 The note is fixed text set with `textContent`. The one part from outside is
-the address of the page, in a `scrip get` line that copy, `y` and a button
-next to the line put on the clipboard. On the page, a fragment that starts
-with `AGE-SECRET-KEY-`, in any letter case, is cut after the key's prefix, so
-a screenshot does not carry the key. In the address of that line, every
-character outside those RFC 3986 allows is percent-encoded, and so are `'`
-and `!`, so a crafted link cannot leave the single quotes in sh, fish or csh.
-The fragment is read from `location` for the key test and the line, and for
-nothing else: no request carries it, nothing stores it, and with no rows on
-the page `selectLines` never runs to rewrite it. Whether the address holds a
-key is the test `scrip get` makes: `AGE-SECRET-KEY-1` or
-`AGE-SECRET-KEY-PQ-1`, 58 characters out of `0-9A-Z`, and nothing else. The
-read of a burn paste whose address holds a key would delete it and show only
-armour, so on its page view.js fetches nothing, the note replaces the warning
-and its button, and `y` is the one key that acts. Without a key, the button
-reads the paste as before. If it is armour,
-the note says that the paste is gone from the server and that `scrip get` can
-no longer fetch it, copy is off, and download keeps the armour as
-`<slug>.age`. The note says what the paste looks like and no more: anybody
-can paste text that starts with the armour line.
+the address of the page. The note tells the reader to run `scrip get`, paste
+the address and press Enter, and copy, `y` and a button next to the address
+put the whole address on the clipboard, not a command line. `scrip get`
+without an argument reads the link from standard input, while an argument
+would put the key in the shell history and, as long as `scrip get` runs, in
+the process list. In the copied address, every character outside those
+RFC 3986 allows is percent-encoded, and so are `'` and `!`, so a reader who
+puts it between single quotes anyway cannot be led out of them in sh, fish
+or csh. A fragment that starts with `AGE-SECRET-KEY-`, in any letter case,
+claims a key. That is the test `scrip get` makes, and it stops before its
+request when the claimed key is not whole. On the page, such a fragment is
+cut after the key's prefix, so a screenshot does not carry the key. The
+note's third sentence, on the passphrase and the reader's own key, shows only
+when the fragment claims no key. The fragment is read from `location` for
+the claim test and the address, and for nothing else: no request carries it,
+nothing stores it, and with no rows on the page `selectLines` never runs to
+rewrite it. On the page of a burn paste whose address claims a key, view.js
+fetches nothing: the read would delete the paste and show only armour, and
+with a damaged key it would spend a paste that the whole key could still
+read. The note replaces the warning and its button there, and `y` is the one
+key that acts. When the fragment claims no key, the button reads the paste
+as before. If it is armour, the note says that the paste is gone from the
+server and that `scrip get` can no longer fetch it, copy is off, and
+download keeps the armour as `<slug>.age`: after that read, the armour is
+only in the page's memory. The note says what the paste looks like and no
+more: anybody can paste text that starts with the armour line.
 
 One constraint for the future: if this origin ever gains cookies or auth,
 pastes have to move to a separate origin first.

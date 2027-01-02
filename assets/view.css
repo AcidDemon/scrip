@@ -27,7 +27,7 @@ body[data-burn] #c { min-height: 0; padding-bottom: 1rem; }
   cursor: pointer;
 }
 #burnread { display: block; margin-top: 1rem; }
-/* The copy button next to the scrip get line in the note of an end-to-end
+/* The copy button next to the address in the note of an end-to-end
    encrypted paste, small enough to sit in the line. */
 #c .getcopy { padding: 0 0.5rem; }
 #burnread[hidden] { display: none; }

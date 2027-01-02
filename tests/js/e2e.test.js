@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
-const { isArmour, isKey, shellAddress, shownAddress } = require("../../assets/view.js");
+const { isArmour, claimsKey, shellAddress, shownAddress } = require("../../assets/view.js");
 const { openPaste, ORIGIN } = require("./stub-page.js");
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -23,14 +23,19 @@ const WHAT =
   "This paste is end-to-end encrypted with age. " +
   "Neither the server nor this page can read it.";
 const ONCE = "It can be read once, and reading it here would delete it without showing it.";
-const HOW = "Read it in a shell with scrip get and the address of this page:";
+const HOW =
+  "To read it, run scrip get in a shell, paste the address of this page " +
+  "and press Enter. Pasting the address after scrip get on the command line " +
+  "would put the key in your shell history.";
 const NO_KEY =
   "Without a key in the address, scrip get asks for the passphrase " +
   "or uses your own age or ssh key.";
 const GONE =
   "This paste is end-to-end encrypted with age. " +
   "Reading it here deleted it on the server, so scrip get can no longer fetch it.";
-const SAVE = "Download it now, and read the file with age -d and the passphrase or your own key.";
+const SAVE =
+  "Download it now, before you close this page: only the page's memory " +
+  "still holds it. Read the file with age -d and the passphrase or your own key.";
 const IDLE =
   "This upload ended on a timeout, not when the sender closed the " +
   "connection, so it may be incomplete. With netcat, -N or -q1 closes it.";
@@ -41,12 +46,12 @@ const keyData = (seed) => Array.from({ length: 58 }, (_, i) => BECH32[(i * 7 + s
 const CLASSIC = "AGE-SECRET-KEY-1" + keyData(3);
 const PQ = "AGE-SECRET-KEY-PQ-1" + keyData(11);
 
-const lineFor = (hash, search = "") => `scrip get '${ORIGIN}/abc${search}${hash}'`;
+const addressFor = (hash, search = "") => `${ORIGIN}/abc${search}${hash}`;
 // What is left of a fragment after the part of a key that the page shows.
 const keyDataOf = (hash) => hash.slice(1).replace(/^AGE-SECRET-KEY-(?:PQ-1|1)?/i, "");
-const shownLine = (page) => page.elements.c.querySelector(".getline");
+const shownLine = (page) => page.elements.c.querySelector(".address");
 const lineButton = (page) => page.elements.c.querySelector(".getcopy");
-// The note as its text reads, the line paragraph with its button's label.
+// The note as its text reads, the address paragraph with its button's label.
 const noteOf = (...paras) => paras.join("\n\n");
 
 // Everything the page holds as text or in an attribute, the note included.
@@ -93,6 +98,18 @@ function assertFragmentKept(page, hash, what) {
   assert.deepEqual(page.replaced, [], `${what}: the address was rewritten`);
 }
 
+// Each copy was the whole address, one line with no command around it, and
+// the page offers no line for a shell either.
+function assertAddressCopied(page, address, count, what) {
+  assert.equal(page.copied.length, count, `${what}: copies`);
+  for (const text of page.copied) {
+    assert.equal(text, address, what);
+    assert.doesNotMatch(text, /[\r\n]/, `${what}: one line`);
+    assert.doesNotMatch(text, /^scrip get/, `${what}: a command line`);
+  }
+  assert.ok(!pageDump(page).includes("scrip get '"), `${what}: a command line on the page`);
+}
+
 // Clicks every control on the page and in the note, and presses every key.
 async function touchEverything(page) {
   const clicked = new Set();
@@ -121,9 +138,10 @@ test("armour gets the note in place of its text, with \\n or \\r\\n", async () =
     const what = JSON.stringify(body.slice(34, 36));
     const page = await openPaste({ body });
     const { c, facts } = page.elements;
-    const line = lineFor("");
-    assert.equal(c.textContent, noteOf(WHAT, HOW, line + " copy", NO_KEY), what);
-    assert.equal(shownLine(page).textContent, line, what);
+    const address = addressFor("");
+    assert.equal(c.textContent, noteOf(WHAT, HOW, address + " copy", NO_KEY), what);
+    assert.equal(shownLine(page).textContent, address, what);
+    assert.equal(lineButton(page).title, "copy the whole address", what);
     assert.equal(c.className, "hljs", what);
     for (const id of ["linestoggle", "wraptoggle", "ansitoggle", "langpick"]) {
       assert.equal(page.elements[id].hidden, true, `${what}: ${id}`);
@@ -181,7 +199,7 @@ test("a language change while the paste loads leaves nothing that draws over the
 test("a paste that is only the armour line is armour too", async () => {
   for (const body of ["-----BEGIN AGE ENCRYPTED FILE-----", "-----BEGIN AGE ENCRYPTED FILE-----\n"]) {
     const page = await openPaste({ body });
-    assert.equal(page.elements.c.textContent, noteOf(WHAT, HOW, lineFor("") + " copy", NO_KEY));
+    assert.equal(page.elements.c.textContent, noteOf(WHAT, HOW, addressFor("") + " copy", NO_KEY));
   }
 });
 
@@ -218,35 +236,37 @@ test("bodies that only look like armour render as before", async () => {
   }
 });
 
-test("the scrip get line copies the whole address, and the page cuts the key short", async () => {
+test("copy gives the whole address and nothing else, and the page cuts the key short", async () => {
   const cases = [
-    // part after "#", how the page shows it, whether it counts as a key
+    // part after "#", how the page shows it, whether it claims a key
     ["", "", false],
     ["#" + CLASSIC, "#AGE-SECRET-KEY-1…", true],
     ["#" + PQ, "#AGE-SECRET-KEY-PQ-1…", true],
     ["#L12", "#L12", false],
-    ["#" + CLASSIC.slice(0, -1), "#AGE-SECRET-KEY-1…", false],
-    ["#" + CLASSIC + "&L12", "#AGE-SECRET-KEY-1…", false],
-    ["#" + PQ + "&L12", "#AGE-SECRET-KEY-PQ-1…", false],
-    ["#" + CLASSIC.toLowerCase(), "#age-secret-key-1…", false],
-    ["#" + PQ.toLowerCase(), "#age-secret-key-pq-1…", false],
-    ["#AGE-SECRET-KEY-PQ-" + keyData(5), "#AGE-SECRET-KEY-…", false],
-    ["#Age-Secret-Key-", "#Age-Secret-Key-…", false],
+    ["#" + CLASSIC.slice(0, -1), "#AGE-SECRET-KEY-1…", true],
+    ["#" + CLASSIC + "&L12", "#AGE-SECRET-KEY-1…", true],
+    ["#" + PQ + "&L12", "#AGE-SECRET-KEY-PQ-1…", true],
+    ["#" + CLASSIC.toLowerCase(), "#age-secret-key-1…", true],
+    ["#" + PQ.toLowerCase(), "#age-secret-key-pq-1…", true],
+    ["#AGE-SECRET-KEY-PQ-" + keyData(5), "#AGE-SECRET-KEY-…", true],
+    ["#Age-Secret-Key-", "#Age-Secret-Key-…", true],
+    ["#AGE-SECRET-KEY-", "#AGE-SECRET-KEY-…", true],
   ];
-  for (const [hash, shownHash, key] of cases) {
+  for (const [hash, shownHash, claim] of cases) {
     const what = hash.slice(0, 24) || "no fragment";
     const page = await openPaste({ body: ARMOUR, hash });
-    const line = lineFor(hash);
-    const shown = lineFor(shownHash);
+    const address = addressFor(hash);
+    assert.equal(shellAddress(address), address, `${what}: nothing to encode`);
+    const shown = addressFor(shownHash);
     assert.equal(shownLine(page).textContent, shown, what);
     const paras = [WHAT, HOW, shown + " copy"];
-    if (!key) paras.push(NO_KEY);
+    if (!claim) paras.push(NO_KEY);
     assert.equal(page.elements.c.textContent, noteOf(...paras), what);
     page.press("y");
     page.elements.copy.click();
     lineButton(page).click();
     await settle();
-    assert.deepEqual(page.copied, [line, line, line], what);
+    assertAddressCopied(page, address, 3, what);
     assertNoKeyOnPage(page, keyDataOf(hash), what);
     assertFragmentKept(page, hash, what);
   }
@@ -263,7 +283,7 @@ test("download saves the fetched armour as <slug>.age", async () => {
   assert.deepEqual(page.copied, []);
   page.press("y");
   await settle();
-  assert.deepEqual(page.copied, [lineFor("#" + CLASSIC, "?lang=python")]);
+  assertAddressCopied(page, addressFor("#" + CLASSIC, "?lang=python"), 1, "download");
   assertFragmentKept(page, "#" + CLASSIC, "download");
 });
 
@@ -317,42 +337,53 @@ test("a line link stays in the address of the note, and works on any other paste
   assert.deepEqual(hits.map((row) => row.textContent), ["two"]);
 });
 
-test("a burn paste whose address holds a key is not read, and nothing reads it", async () => {
-  for (const key of [CLASSIC, PQ]) {
-    const hash = "#" + key;
+test("a burn paste whose address claims a key is not read, and nothing reads it", async () => {
+  const cases = [
+    // part after "#", how the page shows it
+    ["#" + CLASSIC, "#AGE-SECRET-KEY-1…"],
+    ["#" + PQ, "#AGE-SECRET-KEY-PQ-1…"],
+    ["#" + CLASSIC.toLowerCase(), "#age-secret-key-1…"],
+    ["#" + PQ.toLowerCase(), "#age-secret-key-pq-1…"],
+    ["#" + CLASSIC.slice(0, -1), "#AGE-SECRET-KEY-1…"],
+    ["#" + CLASSIC + "&L12", "#AGE-SECRET-KEY-1…"],
+    ["#AGE-SECRET-KEY-", "#AGE-SECRET-KEY-…"],
+  ];
+  for (const [hash, shownHash] of cases) {
+    const what = hash.slice(0, 24);
     const page = await openPaste({ body: ARMOUR, headers: { "X-Scrip-Burn": "1" }, burn: true, hash });
     await settle();
-    assert.deepEqual(page.fetches, [], key);
-    const shown = lineFor(key === PQ ? "#AGE-SECRET-KEY-PQ-1…" : "#AGE-SECRET-KEY-1…");
-    assert.equal(page.elements.c.textContent, noteOf(WHAT + " " + ONCE, HOW, shown + " copy"), key);
+    assert.deepEqual(page.fetches, [], what);
+    const shown = addressFor(shownHash);
+    assert.equal(page.elements.c.textContent, noteOf(WHAT + " " + ONCE, HOW, shown + " copy"), what);
     const burnread = page.elements.burnread;
-    assert.equal(burnread === undefined || burnread.hidden, true, "no button to read it");
-    assert.equal(page.elements.bar.hidden, true);
-    assert.equal(page.body.dataset.burn, "", "the page still waits");
-    assert.equal(page.elements.rawlink.hidden, true);
-    assert.equal(page.elements.facts.textContent, "", "nothing was read to measure");
+    assert.equal(burnread === undefined || burnread.hidden, true, `${what}: no button to read it`);
+    assert.equal(page.elements.bar.hidden, true, what);
+    assert.equal(page.body.dataset.burn, "", `${what}: the page still waits`);
+    assert.equal(page.elements.rawlink.hidden, true, what);
+    assert.equal(page.elements.facts.textContent, "", `${what}: nothing was read to measure`);
     for (const k of ["y", "d", "r"]) page.press(k);
     await settle();
-    assert.deepEqual(page.copied, [lineFor(hash)], `${key}: y copies the line`);
-    assert.deepEqual(page.downloadNames, [], `${key}: d has nothing to save`);
+    assertAddressCopied(page, addressFor(hash), 1, `${what}: y`);
+    assert.deepEqual(page.downloadNames, [], `${what}: d has nothing to save`);
     await touchEverything(page);
-    assert.deepEqual(page.fetches, [], key);
-    assert.deepEqual(page.opened, [], key);
+    assert.deepEqual(page.fetches, [], what);
+    assert.deepEqual(page.opened, [], what);
     page.copied.length = 0;
     lineButton(page).click();
     await settle();
-    assert.deepEqual(page.copied, [lineFor(hash)], key);
-    assertNoKeyOnPage(page, keyDataOf(hash), key);
-    assertFragmentKept(page, hash, key);
+    assertAddressCopied(page, addressFor(hash), 1, `${what}: the button`);
+    assertNoKeyOnPage(page, keyDataOf(hash), what);
+    assertFragmentKept(page, hash, what);
   }
 });
 
 test("a burn paste without a key that turns out to be armour gets the note that it is gone", async () => {
-  const hashes = ["", "#L2", "#" + CLASSIC.slice(0, -1), "#" + CLASSIC.toLowerCase()];
+  const hashes = ["", "#L2", "#L12"];
   for (const hash of hashes) {
-    const what = hash.slice(0, 20) || "no fragment";
+    const what = hash || "no fragment";
     const page = await openPaste({ body: ARMOUR, headers: { "X-Scrip-Burn": "1" }, burn: true, hash });
     assert.deepEqual(page.fetches, [], what);
+    assert.equal(page.elements.burnread.hidden, false, `${what}: the page offers its read`);
     page.elements.burnread.click();
     await settle();
     assert.deepEqual(page.fetches, [{ method: "POST", url: "/raw/abc" }], what);
@@ -408,26 +439,29 @@ test("markup after the armour line stays text", async () => {
   const elements = page.elements.c.children.filter((node) => node.nodeType !== 3);
   assert.deepEqual(
     elements.map((el) => `${el.tagName}.${el.className}`),
-    ["SPAN.getline", "BUTTON.getcopy"],
+    ["SPAN.address", "BUTTON.getcopy"],
   );
   const dump = pageDump(page);
   for (const bit of ["<img", "onerror", "<b>", "bold", "<i>"]) assert.ok(!dump.includes(bit), bit);
 });
 
-test("a crafted address stays one argument in a shell", async () => {
+test("a crafted address reads back whole, pasted where scrip get waits or between quotes", async () => {
   const hashes = ["#';id;'", "#\\';id;'", "#'\\''", "#$(id)`id`", "#!!", "#a b\tc", '#"x"', "#%27"];
   for (const hash of hashes) {
     const address = shellAddress(ORIGIN + "/abc" + hash);
     assert.match(address, /^[A-Za-z0-9\-._~:/?#[\]@$&()*+,;=%]*$/, hash);
-    const line = `scrip get '${address}'`;
-    const out = execFileSync("sh", ["-c", line.replace(/^scrip get /, "printf '%s\\n' ")], {
+    // scrip get without an argument reads the link with read -r.
+    const read = execFileSync("sh", ["-c", 'read -r line; printf "%s\\n" "$line"'], {
+      input: address + "\n",
       encoding: "utf8",
     });
+    assert.equal(read, address + "\n", hash);
+    const out = execFileSync("sh", ["-c", `printf '%s\\n' '${address}'`], { encoding: "utf8" });
     assert.equal(out, address + "\n", hash);
     const page = await openPaste({ body: ARMOUR, hash });
     page.press("y");
     await settle();
-    assert.deepEqual(page.copied, [line], hash);
+    assertAddressCopied(page, address, 1, hash);
   }
   assert.equal(shellAddress(ORIGIN + "/abc#';id;'"), ORIGIN + "/abc#%27;id;%27");
   assert.equal(shellAddress("x!\\"), "x%21%5C");
@@ -451,27 +485,37 @@ test("isArmour takes the armour line first, ended by \\n, \\r\\n or nothing", ()
   for (const text of not) assert.equal(isArmour(text), false, JSON.stringify(text));
 });
 
-test("isKey takes an age key and nothing else, as scrip get does", () => {
-  assert.equal(isKey(CLASSIC), true);
-  assert.equal(isKey(PQ), true);
-  const not = [
-    "",
-    CLASSIC.slice(0, -1),
-    CLASSIC + "Q",
-    CLASSIC + "\n",
-    " " + CLASSIC,
-    CLASSIC + "&L12",
+test("claimsKey takes what starts like a key, in any letter case, as scrip get does", () => {
+  const claims = [
+    CLASSIC,
+    PQ,
     CLASSIC.toLowerCase(),
-    CLASSIC.slice(0, 20) + "q" + CLASSIC.slice(21),
+    PQ.toLowerCase(),
+    CLASSIC.slice(0, -1),
+    CLASSIC + "&L12",
+    CLASSIC + "#L2",
     CLASSIC.slice(0, 20) + "-" + CLASSIC.slice(21),
     "AGE-SECRET-KEY-2" + keyData(3),
-    "AGE-SECRET-KEY-PQ-2" + keyData(3),
     "AGE-SECRET-KEY-PQ1" + keyData(3),
+    "AGE-SECRET-KEY-",
+    "aGe-SeCrEt-KeY-",
+  ];
+  for (const fragment of claims) assert.equal(claimsKey(fragment), true, fragment);
+  const not = [
+    "",
     "L12",
+    "AGE-SECRET-KEY",
+    "AGE-SECRET-KEY1" + keyData(3),
+    " " + CLASSIC,
+    "L2#" + CLASSIC,
+    "%41GE-SECRET-KEY-1" + keyData(3),
+    // The Kelvin sign, which a /u flag would take for a k.
+    "AGE-SECRET-\u212aEY-1" + keyData(3),
+    [CLASSIC],
     undefined,
     null,
   ];
-  for (const fragment of not) assert.equal(isKey(fragment), false, JSON.stringify(fragment));
+  for (const fragment of not) assert.equal(claimsKey(fragment), false, JSON.stringify(fragment));
 });
 
 test("shownAddress cuts only a part after # that starts like a key", () => {
