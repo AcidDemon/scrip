@@ -821,6 +821,7 @@ if [ ! -e "$flags/started" ]; then
     sleep 0.05
     i=$((i + 1))
   done
+  if [ -d "$1" ]; then : > "$flags/next"; fi
   kill -TERM "$PPID" 2>/dev/null
   exit 0
 fi
@@ -860,6 +861,16 @@ exec "$real" "$@"
     std::fs::write(flags.join("last"), b"").unwrap();
     let second = finish(second);
 
+    assert!(
+        flags.join("next").exists(),
+        "run B did not take the lock before run A was signalled"
+    );
+    assert_eq!(
+        first.status.code(),
+        Some(1),
+        "run A did not exit with 1: {:?}",
+        first.status
+    );
     let first_out = text(&first.stdout);
     let first_url = first_out.trim_end();
     assert!(
@@ -873,6 +884,81 @@ exec "$real" "$@"
     );
     let second_url = printed_url(&second);
     let mut want = vec![slug_of(first_url), slug_of(&second_url)];
+    want.sort();
+    let mut got = slugs(&user);
+    got.sort();
+    assert_eq!(got, want);
+    assert_eq!(entries(&user.folder()), ["tokens"]);
+}
+
+/// Ubuntu 26.04's `mkdir` (uutils coreutils 0.10.0) can exit 0 when another
+/// process created the directory between its existence check and its mkdir
+/// call. The lock must still let only one run into `save()`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mkdir_that_says_yes_to_two_runs_still_takes_turns() {
+    if skip("a_mkdir_that_says_yes_to_two_runs_still_takes_turns") {
+        return;
+    }
+    let sv = server().await;
+    let mut user = User::new(sv.port);
+    let real_mkdir = which("mkdir", &user.path).expect("mkdir on the PATH");
+    let real_mv = which("mv", &user.path).expect("mv on the PATH");
+    let shims = user.dir.path().join("shims");
+    std::fs::create_dir(&shims).unwrap();
+    let flags = user.dir.path().join("flags");
+    std::fs::create_dir(&flags).unwrap();
+    let mkdir = shims.join("mkdir");
+    std::fs::write(
+        &mkdir,
+        format!(
+            r#"#!/bin/sh
+case "$1" in */lock) ;; *) exec '{}' "$@" ;; esac
+'{}' "$@" 2>/dev/null
+exit 0
+"#,
+            real_mkdir.display(),
+            real_mkdir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mkdir, Permissions::from_mode(0o755)).unwrap();
+    let mv = shims.join("mv");
+    std::fs::write(
+        &mv,
+        format!(
+            r#"#!/bin/sh
+if [ ! -e '{}/one' ]; then
+  : > '{}/one'
+  i=0
+  while [ ! -e '{}/two' ] && [ "$i" -lt 50 ]; do
+    sleep 0.01
+    i=$((i + 1))
+  done
+else
+  : > '{}/two'
+fi
+exec '{}' "$@"
+"#,
+            flags.display(),
+            flags.display(),
+            flags.display(),
+            flags.display(),
+            real_mv.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mv, Permissions::from_mode(0o755)).unwrap();
+    let mut path = OsString::from(&shims);
+    path.push(":");
+    path.push(&user.path);
+    user.path = path;
+
+    let first = user.spawn(Path::new(SCRIPT_PATH), &[], b"first\n");
+    let second = user.spawn(Path::new(SCRIPT_PATH), &[], b"second\n");
+    let first_url = printed_url(&finish(first));
+    let second_url = printed_url(&finish(second));
+
+    let mut want = vec![slug_of(&first_url), slug_of(&second_url)];
     want.sort();
     let mut got = slugs(&user);
     got.sort();
