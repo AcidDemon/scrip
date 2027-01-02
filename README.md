@@ -220,6 +220,29 @@ put in a single-quoted shell word: the host takes letters, digits, `.` and `-`,
 the optional port takes digits, and the path takes letters, digits, `.`, `-`,
 `_`, `~` and `/`. Startup refuses anything else.
 
+## Web form
+
+An instance can put a paste form on its landing page, for people without a
+terminal at hand. It is off by default, and `web_form = true` turns it on. The
+form has a text box, a choice of expiry, a burn box and a button. It posts to
+`POST /form`, and scrip answers with a redirect to the new paste. Line ends
+come back as LF, since browsers send the text with CRLF.
+
+A form post passes the same checks as `POST /`: the ban list, the rate limit
+and its auto-ban, the size cap, the per-source cap and the quota. The size cap
+counts the text after CRLF has become LF. On top of that, the post must carry
+an `Origin` header with the scheme, host and port of `base_url`, or it gets a
+403. A missing `Origin` and `Origin: null` get the 403 too. The check stops
+another site from having a visitor's browser post to your instance.
+
+A paste from the form has a delete token like any other, but nobody gets it,
+because the reply is a redirect and the browser would have nowhere to keep
+it. Such a paste stays until it expires, or until the admin removes it with
+`scrip rm`.
+
+With the form off, the landing page has no form and `POST /form` answers 404,
+as for any path scrip does not serve.
+
 ## Command line client
 
 scrip also serves a client: a POSIX shell script that needs curl, and age for
@@ -504,7 +527,7 @@ lives at `/etc/scrip/scrip.toml` unless `--config` says otherwise.
 | `trusted_proxies` | `["127.0.0.0/8", "::1/128"]` | networks, in CIDR form, whose `X-Forwarded-For` is believed; empty believes nobody, and a /0 is refused |
 | `tcp_proxy_protocol` | `false` | a TCP connection from a peer in `trusted_proxies` must start with a PROXY protocol header, version 1 or 2, and the address in it is the source. Every address in `trusted_proxies` is then believed about who the client is, so list only the proxy. Turn it on only when everything that can reach the TCP port from a listed address writes the header: behind sslh, stunnel, a Tor onion service or an SSH tunnel that does not, a client can pick its own address, and with the default list that is anything on the host. See [the PROXY protocol](deploy/README.md#proxy-protocol-on-the-tcp-port) |
 | `max_paste_bytes` | `524288` | size cap per paste |
-| `max_inflight_bytes` | `268435456` | upload bytes that all connections on both listeners may hold in memory at once. An upload that would go past it gets `scrip: busy, try again` on TCP and a 503 on HTTP, and nothing is stored. Must be at least `max_paste_bytes` + 4096 |
+| `max_inflight_bytes` | `268435456` | upload bytes that all connections on both listeners may hold in memory at once. An upload that would go past it gets `scrip: busy, try again` on TCP and a 503 on HTTP, and nothing is stored. Must be at least `max_paste_bytes` + 4096, and 3 × `max_paste_bytes` + 4096 with `web_form` on |
 | `quota_bytes` | `1073741824` | total store cap, evicts expired and half-aged pastes before refusing |
 | `retention_days` | `30` | age at which a paste is deleted |
 | `rate_per_minute` | `6.0` | pastes per minute per source |
@@ -528,6 +551,7 @@ lives at `/etc/scrip/scrip.toml` unless `--config` says otherwise.
 | `log_pastes` | `"url"`, `"off"` under encryption | success log detail: `"url"` stored id + size, `"full"` id + size + author IP, `"off"` size only |
 | `encrypt_at_rest` | `false` | seal new pastes with a key derived from their URL |
 | `contact_email` | unset | shown on the landing page for takedowns; unset hides the line |
+| `web_form` | `false` | a paste form on the landing page, which posts to `POST /form`; off, the page has no form and the route answers 404. See [Web form](#web-form) |
 
 Rate limits and connection caps key on the address for IPv4 and on the /64 for
 IPv6, because a residential IPv6 customer holds 2^64 addresses. IPv6 sources

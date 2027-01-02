@@ -69,3 +69,6 @@ db_path = "/var/lib/scrip/scrip.db"
 # splits it into two halves and joins them in the browser, so it is not
 # sitting in the HTML for a scraper to lift. Unset hides the contact line.
 #contact_email = "abuse@example.com"
+
+# A paste form on the landing page, for pasting from a browser.
+#web_form = false
