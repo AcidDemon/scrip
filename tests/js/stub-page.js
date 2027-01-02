@@ -179,7 +179,8 @@ function fakeClock() {
 // guesses `detect`: the markup is the text, escaped. `detected` then
 // collects the sample of each job, and `highlighted` the text of each job
 // that got markup. "manual" leaves ready and the answers to the test,
-// through `workers`; "fails" reports an error as the worker loads, as when
+// through `workers`, whose postLate(data) delivers a message even after
+// terminate; "fails" reports an error as the worker loads, as when
 // its script is blocked; "throws" makes the constructor throw, and null
 // leaves Worker out of the page. With clock, timers run only on tick(ms).
 // select(true) selects text in the paste and select(false) clears it.
@@ -256,6 +257,10 @@ async function openPaste({
     // What the worker posts to the page. After terminate it posts nothing.
     post(data) {
       if (!this.terminated && this.onmessage) this.onmessage({ data });
+    }
+    // A message that was on its way when the page terminated the worker.
+    postLate(data) {
+      if (this.onmessage) this.onmessage({ data });
     }
     fail() {
       if (!this.terminated && this.onerror) this.onerror({ type: "error" });
@@ -358,6 +363,8 @@ async function openPaste({
     workers,
     tick: timers.tick,
     body: context.document.body,
+    // Runs code in the page's realm, whose built-ins view.js uses.
+    evaluate: (code) => vm.runInContext(code, context),
   };
 }
 

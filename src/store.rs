@@ -23,6 +23,9 @@ pub struct NewPaste<'a> {
     pub delete_token_hash: Option<&'a [u8]>,
     /// How the upload ended. Anything but EOF means it may be incomplete.
     pub ended: EndReason,
+    /// The language the upload named, one of `lang::NAMES`. `'static`, so
+    /// that it comes from that list and not from the request.
+    pub lang: Option<&'static str>,
 }
 
 /// A live paste as the read paths return it.
@@ -32,13 +35,25 @@ pub struct StoredPaste {
     pub ended: EndReason,
     /// The row's expiry, in Unix seconds.
     pub expires_at: i64,
+    /// The row's language when it is one of `lang::NAMES`. Anything else in
+    /// the column reads as None.
+    pub lang: Option<&'static str>,
 }
 
 fn stored_paste(r: &rusqlite::Row) -> rusqlite::Result<StoredPaste> {
+    // Looked up again, so that a row written by another version or by hand
+    // cannot put free text into a response header.
+    let lang = match r.get_ref(3)? {
+        rusqlite::types::ValueRef::Text(t) => {
+            std::str::from_utf8(t).ok().and_then(crate::lang::named)
+        }
+        _ => None,
+    };
     Ok(StoredPaste {
         body: r.get(0)?,
         ended: EndReason::from_db(r.get(1)?),
         expires_at: r.get(2)?,
+        lang,
     })
 }
 
@@ -94,7 +109,8 @@ CREATE TABLE IF NOT EXISTS paste (
   source_key TEXT,
   burn       INTEGER NOT NULL DEFAULT 0,
   delete_token_hash BLOB,
-  ended      INTEGER NOT NULL DEFAULT 0
+  ended      INTEGER NOT NULL DEFAULT 0,
+  lang       TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS paste_expires ON paste(expires_at);
 CREATE INDEX IF NOT EXISTS paste_size ON paste(size);
@@ -272,11 +288,11 @@ impl Store {
         tx.commit()
     }
 
-    /// Adds the per-paste columns (`burn`, `delete_token_hash`, `ended`) to
-    /// a database created before they existed. Guarded ALTERs in one
-    /// transaction, same rerunnable shape as `migrate_source_key`; old rows
-    /// keep burn = 0, a NULL token hash, which no presented token can ever
-    /// match, and ended = 0 (EOF).
+    /// Adds the per-paste columns (`burn`, `delete_token_hash`, `ended`,
+    /// `lang`) to a database created before they existed. Guarded ALTERs in
+    /// one transaction, same rerunnable shape as `migrate_source_key`; old
+    /// rows keep burn = 0, a NULL token hash, which no presented token can
+    /// ever match, ended = 0 (EOF) and a NULL lang.
     fn migrate_paste_options(conn: &mut Connection) -> rusqlite::Result<()> {
         let tx = migration_tx(conn)?;
         if !has_column(&tx, "paste", "burn")? {
@@ -287,6 +303,9 @@ impl Store {
         }
         if !has_column(&tx, "paste", "ended")? {
             tx.execute_batch("ALTER TABLE paste ADD COLUMN ended INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if !has_column(&tx, "paste", "lang")? {
+            tx.execute_batch("ALTER TABLE paste ADD COLUMN lang TEXT;")?;
         }
         tx.commit()
     }
@@ -321,8 +340,8 @@ impl Store {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let r = conn.execute(
             "INSERT INTO paste (slug, body, size, created_at, expires_at, source_ip, source_key,
-                                burn, delete_token_hash, ended)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                burn, delete_token_hash, ended, lang)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 p.slug,
                 p.body,
@@ -333,7 +352,8 @@ impl Store {
                 key,
                 p.burn as i64,
                 p.delete_token_hash,
-                p.ended as i64
+                p.ended as i64,
+                p.lang
             ],
         );
         match r {
@@ -362,7 +382,7 @@ impl Store {
     pub fn get_stored(&self, slug: &str) -> rusqlite::Result<Option<StoredPaste>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
-            "SELECT body, ended, expires_at FROM paste
+            "SELECT body, ended, expires_at, lang FROM paste
              WHERE slug = ?1 AND burn = 0 AND expires_at > unixepoch()",
             params![slug],
             stored_paste,
@@ -388,9 +408,9 @@ impl Store {
         let row: Option<(StoredPaste, i64)> = conn
             .query_row(
                 "DELETE FROM paste WHERE slug = ?1 AND burn = 1 AND expires_at > unixepoch()
-                 RETURNING body, ended, expires_at, size",
+                 RETURNING body, ended, expires_at, lang, size",
                 params![slug],
-                |r| Ok((stored_paste(r)?, r.get(3)?)),
+                |r| Ok((stored_paste(r)?, r.get(4)?)),
             )
             .map(Some)
             .or_else(|e| match e {

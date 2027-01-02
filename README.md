@@ -97,9 +97,11 @@ put any line in front of it, or upload it with curl as above.
 
 ## Read
 
-`https://paste.example.com/<slug>` is the viewer. Language detection is
-automatic and looks at the first 4 KiB of the paste; the picker in the status
-bar overrides it, as does `?lang=rust`.
+`https://paste.example.com/<slug>` is the viewer. It highlights the paste in
+the language that `?lang=rust` in the link names, else in the one the
+uploader named (see [Per-paste options](#per-paste-options)), else in the one
+it detects from the first 4 KiB of the paste. The picker in the status bar
+changes it.
 Logs are the exception: `?lang=log` covers journalctl, syslog and the usual
 bracketed-level formats, but it never wins detection on its own, because a log
 grammar matches a little of almost any text.
@@ -109,7 +111,8 @@ the status bar says so.
 `https://paste.example.com/raw/<slug>` serves the exact bytes as `text/plain`,
 which is what you want for `curl` and `wget`. The `X-Scrip-Expires` header
 holds the paste's expiry in Unix seconds, and the read that deletes a burn
-paste also sends `X-Scrip-Burn: 1`.
+paste also sends `X-Scrip-Burn: 1`. `X-Scrip-Lang` names the language the
+uploader gave, if any.
 
 Click a line number to link to that line, shift-click a second to select a
 range: the URL becomes `#L7-L9` and opens scrolled there. The bar also carries
@@ -143,9 +146,10 @@ full, scrip may delete pastes older than half the retention before they expire.
 
 ## Per-paste options
 
-HTTP uploads accept options in the query string. TCP uploads use the defaults:
-the protocol has no options, so text that looks like one is paste content like
-the rest.
+HTTP uploads accept options in the query string, and the language also from a
+header or the name of the uploaded file. TCP uploads use the defaults: the
+protocol has no options, so text that looks like one is paste content like the
+rest.
 
 ```sh
 curl --data-binary @debug.log 'https://paste.example.com/?ttl=2h'
@@ -168,6 +172,26 @@ leaves out raw on a burn paste, and `r` does nothing there. Without
 JavaScript the button posts a form and the browser shows the bare text.
 Share the viewer link, not the raw one: any GET of `/raw/<slug>` eats the
 paste, mail scanners included.
+
+```sh
+curl --data-binary @main.rs 'https://paste.example.com/?lang=rust'
+curl --data-binary @main.rs -H 'X-Filename: main.rs' https://paste.example.com/
+curl -F file=@main.rs https://paste.example.com/
+```
+
+`lang` names the language of the paste: one of the names in the viewer's
+picker, or `plain` for none. Those are bash, c, cpp, csharp, css, diff, go,
+graphql, java, javascript, json, kotlin, less, log, lua, makefile, markdown,
+nix, objectivec, perl, php, python, r, ruby, rust, scss, shell, sql, swift,
+toml, typescript, vbnet, wasm, xml and yaml, in lower case. Anything else is a
+400. Without `lang`, the server takes the language from the extension in the
+`X-Filename` header, or else from the extension of the file that `curl -F`
+sends. Each language's usual extension works, such as `.rs`, `.py`, `.sh`,
+`.yml` or `.h`, and so does a file named `Makefile`; the table is in
+`src/lang.rs`. A name it does not know, such as `notes.txt`, gives no language
+and is not an error. The server keeps only the language, never the filename.
+The viewer highlights the paste in that language unless its link has a `?lang=`
+of its own, and the picker can still change it.
 
 Every curl paste answers with an `X-Delete-Token` header, and presenting that
 token deletes the paste:

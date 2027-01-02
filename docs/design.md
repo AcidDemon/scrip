@@ -194,7 +194,8 @@ CREATE TABLE paste (
   source_key TEXT,             -- the /32 or /64 source_ip keys as
   burn       INTEGER NOT NULL DEFAULT 0,
   delete_token_hash BLOB,      -- SHA-256 of the token handed to the uploader
-  ended      INTEGER NOT NULL DEFAULT 0  -- 0 EOF, 1 idle timeout, 2 total deadline
+  ended      INTEGER NOT NULL DEFAULT 0, -- 0 EOF, 1 idle timeout, 2 total deadline
+  lang       TEXT              -- a name from src/lang.rs, NULL without a hint
 ) STRICT;
 
 CREATE TABLE ban (
@@ -312,15 +313,18 @@ GET  /<slug>        viewer shell, text/html; for a burn paste a copy that
                     waits for a click and fetches nothing
 GET  /raw/<slug>    text/plain; charset=utf-8, plus X-Scrip-Expires with the
                     expiry in Unix seconds, X-Scrip-Burn: 1 on the read that
-                    deletes a burn paste, and X-Scrip-Incomplete: idle or
-                    deadline when a timeout ended the TCP upload; HEAD sends
-                    none of them
+                    deletes a burn paste, X-Scrip-Incomplete: idle or
+                    deadline when a timeout ended the TCP upload, and
+                    X-Scrip-Lang with the language the uploader named; HEAD
+                    sends none of them
 POST /raw/<slug>    the same as GET; the button of a burn paste sends it
 POST /              body is the paste, or the file of a multipart/form-data
-                    upload; returns the URL and X-Delete-Token. When Accept
-                    names application/json, it returns status 200,
-                    Content-Type: application/json, Cache-Control: no-store
-                    and one line:
+                    upload. ?lang=, else X-Filename, else the filename of
+                    the part names the language; a ?lang= that is not a
+                    listed name is a 400. Returns the URL and
+                    X-Delete-Token. When Accept names application/json, it
+                    returns status 200, Content-Type: application/json,
+                    Cache-Control: no-store and one line:
                     {"url":...,"raw_url":...,"delete_token":...,"expires_at":...}
                     with expires_at in Unix seconds; errors stay plain text
 DELETE /<slug>      X-Delete-Token authorizes; a wrong token is a 404
@@ -355,6 +359,22 @@ charged, only the bytes that arrive, and the file part of a form is cut out of
 that buffer without a copy. Every other content type is stored as received, including
 `application/x-www-form-urlencoded`, because `curl --data-binary @file` sends
 that type too.
+
+An upload names the language of its paste in one of three ways, and the first
+that gives a name wins: `?lang=`, the `X-Filename` header, then the filename of
+the multipart part. `src/lang.rs` holds the names, the picker's list plus
+`plain`. A `?lang=` outside the list is a 400 with a fixed line that does not
+repeat the value. A filename gives a name only by its extension, the part
+after the last dot in lower case, when that is 1 to 12 characters of `a-z0-9`
+and in a table of the download extensions and a few second spellings, or when
+the whole name is `Makefile`. A filename over 255 bytes, not UTF-8, or with a
+control character, U+2028 or U+2029 anywhere gives nothing. No filename is an
+error, and none is stored, logged or sent back. The row keeps only the name,
+and both read paths look it up in the list again, so `X-Scrip-Lang` carries a
+listed name or nothing. The TCP door reads no hint. The viewer sends the
+worker the reader's `?lang=`, else the stored name, else nothing, and then the
+worker guesses. The picker shows the last `language-` class on the paste that
+it offers, so `?lang=js` shows javascript.
 
 `client/scrip`, the command line client, is a POSIX `sh` script that needs
 curl, and age for encrypted pastes. It is compiled in and served at
@@ -452,6 +472,15 @@ This origin serves anonymous hostile content, so the viewer is built defensively
   Plain rows, ANSI colours and all other paste text go in through
   `textContent`. The page terminates a worker whose pass takes longer than
   2 seconds.
+- the rows built from that markup have a budget. A span that runs over
+  several lines is opened again at the start of each row and closed at its
+  end, and some grammars nest spans as deep as the paste goes, such as
+  nested comments in Rust and template strings in JavaScript. The tags the
+  rows add this way may come to the length of the markup plus 64 KiB. Past
+  that, `lineMarkup` gives up before the page writes any row, and the paste
+  shows as plain rows with `highlighting off, nested too deeply` in the
+  status bar. A refusal, or a throw while the rows are built, ends the job,
+  so a change of selection does not start the build again.
 
 highlight.js and its themes are embedded in the binary with `include_str!`, so
 the viewer pulls nothing from a CDN and the CSP can stay this tight.

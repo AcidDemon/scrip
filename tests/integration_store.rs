@@ -854,7 +854,8 @@ fn ended_migration_upgrades_a_v0_2_2_db() {
         StoredPaste {
             body: b"a".to_vec(),
             ended: EndReason::Eof,
-            expires_at: exp
+            expires_at: exp,
+            lang: None,
         }
     );
     assert_eq!(
@@ -862,7 +863,8 @@ fn ended_migration_upgrades_a_v0_2_2_db() {
         StoredPaste {
             body: b"b".to_vec(),
             ended: EndReason::Eof,
-            expires_at: exp
+            expires_at: exp,
+            lang: None,
         }
     );
     s.insert_paste_opts(NewPaste {
@@ -880,6 +882,115 @@ fn ended_migration_upgrades_a_v0_2_2_db() {
         s.get_stored("oldplain").unwrap().unwrap().ended,
         EndReason::Eof
     );
+}
+
+/// A v0.3.0 database has every paste column but `lang`. Opening it adds
+/// the column, its rows read without a language on both read paths, a new
+/// row keeps its language, and a second open is a no-op.
+#[test]
+fn lang_migration_upgrades_a_v0_3_0_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let exp = far();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE paste (
+              slug       TEXT    PRIMARY KEY,
+              body       BLOB    NOT NULL,
+              size       INTEGER NOT NULL,
+              created_at INTEGER NOT NULL,
+              expires_at INTEGER NOT NULL,
+              source_ip  TEXT,
+              source_key TEXT,
+              burn       INTEGER NOT NULL DEFAULT 0,
+              delete_token_hash BLOB,
+              ended      INTEGER NOT NULL DEFAULT 0
+            ) STRICT;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO paste (slug, body, size, created_at, expires_at, source_ip, source_key,
+                                burn, ended)
+             VALUES ('oldplain', x'61', 1, 1, ?1, '::1', '::1', 0, 1),
+                    ('oldburn0', x'62', 1, 1, ?1, '::1', '::1', 1, 0)",
+            [exp],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(
+        s.get_stored("oldplain").unwrap().unwrap(),
+        StoredPaste {
+            body: b"a".to_vec(),
+            ended: EndReason::IdleTimeout,
+            expires_at: exp,
+            lang: None,
+        }
+    );
+    assert_eq!(
+        s.claim_burn_stored("oldburn0").unwrap().unwrap(),
+        StoredPaste {
+            body: b"b".to_vec(),
+            ended: EndReason::Eof,
+            expires_at: exp,
+            lang: None,
+        }
+    );
+    s.insert_paste_opts(NewPaste {
+        lang: Some("rust"),
+        ..row("newrust0", b"c")
+    })
+    .unwrap();
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(
+        s.get_stored("newrust0").unwrap().unwrap().lang,
+        Some("rust")
+    );
+    assert_eq!(s.get_stored("oldplain").unwrap().unwrap().lang, None);
+}
+
+/// Both read paths look the stored language up again, so a value that is
+/// not one of the names, written straight to the table, reads as None.
+#[test]
+fn a_stored_lang_is_looked_up_again_on_read() {
+    let (d, s) = temp_store();
+    let conn = rusqlite::Connection::open(d.path().join("t.db")).unwrap();
+    for (i, (value, want)) in [
+        ("'go'", Some("go")),
+        ("'plain'", Some("plain")),
+        ("'Go'", None),
+        ("'go '", None),
+        ("'go' || char(10)", None),
+        ("''", None),
+        ("'sh'", None),
+        ("CAST(x'ff' AS TEXT)", None),
+        ("NULL", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for burn in [false, true] {
+            let slug = format!("lang{i}{}", u8::from(burn));
+            s.insert_paste_opts(NewPaste {
+                burn,
+                ..row(&slug, b"x")
+            })
+            .unwrap();
+            conn.execute(
+                &format!("UPDATE paste SET lang = {value} WHERE slug = ?1"),
+                [&slug],
+            )
+            .unwrap();
+            let read = if burn {
+                s.claim_burn_stored(&slug)
+            } else {
+                s.get_stored(&slug)
+            };
+            assert_eq!(read.unwrap().unwrap().lang, want, "{value} burn={burn}");
+        }
+    }
 }
 
 /// Both read paths hand back the end reason and the expiry the row was
@@ -905,7 +1016,8 @@ fn stored_paste_carries_the_end_reason() {
             StoredPaste {
                 body: b"body".to_vec(),
                 ended,
-                expires_at
+                expires_at,
+                lang: None,
             }
         );
         assert_eq!(s.get_paste(slug).unwrap().unwrap(), b"body");
@@ -923,7 +1035,8 @@ fn stored_paste_carries_the_end_reason() {
         StoredPaste {
             body: b"gone".to_vec(),
             ended: EndReason::TotalDeadline,
-            expires_at: exp + 4
+            expires_at: exp + 4,
+            lang: None,
         }
     );
     assert_eq!(s.claim_burn_stored("burndead").unwrap(), None);

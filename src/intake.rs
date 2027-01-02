@@ -317,10 +317,10 @@ pub enum StoreOutcome {
     Error,
 }
 
-/// Per-paste knobs. The HTTP door fills them from its query string. The TCP
-/// door sets only `ended`: raw bytes until EOF leave no room for options
-/// without corrupting pastes that happen to start with an option line.
-/// Build one with the fields you set and `..Default::default()`.
+/// Per-paste knobs. The HTTP door fills them from the request. The TCP door
+/// sets only `ended`: raw bytes until EOF leave no room for options without
+/// corrupting pastes that happen to start with an option line. Build one
+/// with the fields you set and `..Default::default()`.
 #[derive(Default, Clone, Copy)]
 pub struct PasteOpts {
     /// Requested lifetime in seconds; clamped between one minute and the
@@ -331,6 +331,8 @@ pub struct PasteOpts {
     /// How the TCP read ended. HTTP always stores EOF: a slow request ends
     /// in a 504 and stores nothing.
     pub ended: EndReason,
+    /// The language the upload named, one of `lang::NAMES`.
+    pub lang: Option<&'static str>,
 }
 
 /// 128-bit hex delete token and the SHA-256 of its hex form (what the
@@ -710,6 +712,7 @@ pub async fn store_paste(
                 burn: opts.burn,
                 delete_token_hash: Some(&th),
                 ended: opts.ended,
+                lang: opts.lang,
             })
         })
         .await

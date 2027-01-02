@@ -48,6 +48,26 @@
       if (typeof name !== "string" || !/^[a-z0-9]{1,12}$/.test(name)) return "txt";
       return Object.prototype.hasOwnProperty.call(EXT, name) ? EXT[name] : "txt";
     },
+    // The language a job asks for: the reader's ?lang= in the link, else
+    // the one the uploader named (X-Scrip-Lang), else null, and the worker
+    // guesses. Either name goes to the worker as it came.
+    startLang: function (link, hint) {
+      if (typeof link === "string" && link !== "") return link;
+      if (typeof hint === "string" && hint !== "") return hint;
+      return null;
+    },
+    // What the picker shows for the classes of #c: of its language- classes,
+    // the last one the picker offers, else plain. A short name from the link
+    // comes first and the grammar's own name after it, as in
+    // "language-js hljs language-javascript".
+    pickerLang: function (className) {
+      var names = String(className).split(/\s+/);
+      for (var i = names.length - 1; i >= 0; i--) {
+        var m = /^language-(.+)$/.exec(names[i]);
+        if (m && LANGS_REST.indexOf(m[1]) >= 0) return m[1];
+      }
+      return "plain";
+    },
     // The text without carriage returns. The HTML parser turns a "\r" into a
     // line break when the page writes markup, adding rows that are not lines
     // of the paste.
@@ -81,25 +101,48 @@
     // number them. Spans may cross newlines (block comments): each row closes
     // the ones still open and the next row opens them again. A trailing line
     // break makes no row of its own unless keepLast is true.
+    //
+    // Some grammars nest spans as deep as the paste goes, such as nested
+    // comments in Rust or template strings in JavaScript, and every row
+    // opens all of them again: 1,500 spans over 3,000 lines make 150 MB of
+    // rows. So the tags the rows open and close again may add up to the
+    // length of the markup plus 64 KiB. Each row is checked before it is
+    // built, and past the budget the result is null.
     lineMarkup: function (html, keepLast) {
       var openTags = [];
+      var openLen = 0;
+      var budget = html.length + 65536;
       var lines = html.split("\n");
       if (!keepLast && lines.length > 1 && lines[lines.length - 1].replace(/<[^>]*>/g, "") === "") lines.pop();
-      var out = lines.map(function (line) {
+      var out = [];
+      for (var n = 0; n < lines.length; n++) {
+        var line = lines[n];
+        // an empty block serializes to nothing on copy; a real newline inside
+        // keeps blank lines present in selections
+        if (line === "") {
+          out.push('<span class="line">\n</span>');
+          continue;
+        }
+        budget -= openLen;
+        if (budget < 0) return null;
         var prefix = openTags.join("");
         var tokens = line.match(/<span[^>]*>|<\/span>/g) || [];
         tokens.forEach(function (t) {
-          if (t === "</span>") openTags.pop();
-          else openTags.push(t);
+          if (t !== "</span>") {
+            openTags.push(t);
+            openLen += t.length;
+          } else if (openTags.length) {
+            openLen -= openTags.pop().length;
+          }
         });
+        budget -= 7 * openTags.length;
+        if (budget < 0) return null;
         var suffix = "";
         for (var i = 0; i < openTags.length; i++) suffix += "</span>";
-        // an empty block serializes to nothing on copy; a real newline inside
-        // keeps blank lines present in selections
-        var body = line === "" ? "\n" : prefix + line + suffix;
-        if (line !== "" && lib.drawsNothing(line.replace(/<[^>]*>/g, ""))) body += "\n";
-        return '<span class="line">' + body + "</span>";
-      });
+        var body = prefix + line + suffix;
+        if (lib.drawsNothing(line.replace(/<[^>]*>/g, ""))) body += "\n";
+        out.push('<span class="line">' + body + "</span>");
+      }
       // blocks break lines visually and copy as newlines; a joining "\n"
       // would double every break under pre-wrap
       return out.join("");
@@ -470,11 +513,14 @@
   // The page's one write of markup: the rows of the worker's markup, and only
   // when lib.safeMarkup finds nothing in it but spans with a class and
   // escaped text. A paste that ends in carriage returns after its last line
-  // feed keeps that row, as plainLines does.
+  // feed keeps that row, as plainLines does. Returns "" once the rows are on
+  // the page, else the note that says why they are not.
   function wrapLines(html) {
-    if (!lib.safeMarkup(html)) return false;
-    c.innerHTML = lib.lineMarkup(html, !/\n$/.test(shown));
-    return true;
+    if (!lib.safeMarkup(html)) return HL_NONE;
+    var rows = lib.lineMarkup(html, !/\n$/.test(shown));
+    if (rows === null) return HL_DEEP;
+    c.innerHTML = rows;
+    return "";
   }
 
   // Highlighting adds a node per token and wrapping adds one per line, and
@@ -609,6 +655,7 @@
   var factParts = [];
   var HL_SLOW = "highlighting off, it took longer than 2 s";
   var HL_NONE = "highlighting off, not available in this browser";
+  var HL_DEEP = "highlighting off, nested too deeply";
   // Whether the rows on the page are in the paste's own colours.
   var inColour = false;
   // A #L link scrolls the page once, when the first rows are on it.
@@ -657,9 +704,8 @@
   // Rows in the paste's own colours go at once: copy promises to show in
   // plain text what it copied.
   function highlight(lines, fromColour) {
-    var offered = LANGS_REST.indexOf(lang) >= 0;
-    setClass(offered ? "language-" + lang + " hljs" : "hljs");
-    langPick.value = offered ? lang : "plain";
+    setClass(LANGS_REST.indexOf(lang) >= 0 ? "language-" + lang + " hljs" : "hljs");
+    langPick.value = lib.pickerLang(c.className);
     job = { id: ++jobCount, text: lib.pageText(shown), lang: lang || null, lines: lines };
     if (fromColour) drawPlain();
     startWorker();
@@ -721,15 +767,23 @@
     if (a.lang === null) {
       // Nothing detected.
       setClass("hljs");
-      langPick.value = "plain";
+      langPick.value = lib.pickerLang(c.className);
       drawPlain();
       endJob();
       return;
     }
     // Plain rows with text selected in them stay until the selection is gone.
     if (job.plain && selecting()) return;
-    if (typeof a.lang !== "string" || !/^[a-z0-9_-]+$/.test(a.lang) || !wrapLines(a.html)) {
-      giveUp(HL_NONE);
+    // A refusal or a throw ends the job, so that a selection change does not
+    // build the rows again.
+    var why = HL_NONE;
+    try {
+      if (typeof a.lang === "string" && /^[a-z0-9_-]+$/.test(a.lang)) why = wrapLines(a.html);
+    } catch (e) {
+      why = HL_NONE;
+    }
+    if (why) {
+      giveUp(why);
       return;
     }
     // The classes highlight.js left on the element: the name asked for, then
@@ -737,9 +791,7 @@
     setClass(a.named === true && job.lang
       ? "language-" + job.lang + " hljs" + (a.lang === job.lang ? "" : " language-" + a.lang)
       : "hljs language-" + a.lang);
-    var m = /language-(\S+)/.exec(c.className);
-    var detected = m ? m[1] : "plain";
-    langPick.value = LANGS.indexOf(detected) >= 0 ? detected : "plain";
+    langPick.value = lib.pickerLang(c.className);
     endJob();
     rowsShown();
   }
@@ -801,7 +853,7 @@
       langPick.hidden = false;
       if (lang === "plain") {
         c.className = "hljs"; // theme colours, no tokenizer pass
-        langPick.value = "plain";
+        langPick.value = lib.pickerLang(c.className);
         plainLines(lines);
       } else {
         toWorker = true;
@@ -840,6 +892,7 @@
         if (!r.ok) throw new Error(r.status);
         burned = r.headers.get("X-Scrip-Burn") === "1";
         incomplete = r.headers.get("X-Scrip-Incomplete");
+        lang = lib.startLang(params.get("lang"), r.headers.get("X-Scrip-Lang"));
         // A paste that this read deleted has no time left to show.
         expiry = burned ? "" : lib.expiresIn(r.headers.get("X-Scrip-Expires"),
           lib.serverNow(r.headers.get("Date"), Date.now()));
