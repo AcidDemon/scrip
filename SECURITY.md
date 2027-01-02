@@ -85,27 +85,33 @@ worker, so any you find is not ours.
    and plant changed files under it, cached for a year. A random number is
    one they could not guess.
 3. Turn on `clear_site_data` for 30 days, so that readers who come back within
-   a month get it. Every HTML page scrip sends, the 404 page included, then
-   carries `Clear-Site-Data: "cache", "storage"`. It costs something while it
+   a month get it. Every response scrip sends then carries
+   `Clear-Site-Data: "cache", "storage"`: pages, `/raw`, `/assets/`, every
+   404, and the busy and timeout answers. The one exception is a vendored file
+   under the new tag, which nobody could know while they were in. An intruder
+   can put a worker's script at any address, and the worker goes only when its
+   update check meets the header. It costs something while it
    is on: browsers fetch the vendored files again on every page, and a theme a
    reader picks is forgotten at the next page load. Turn it off after the 30
    days and restart.
 4. Tell readers that anyone who opened an encrypted link, or typed a
    passphrase, while the server was not clean should treat that paste as read.
-5. Know what step 3 does about a service worker. We checked on 127.0.0.1 with
-   a worker registered at `/sw.js`, a path scrip does not serve, in headless
-   Chromium 152 and Firefox 155 on Linux:
-   - Chromium drops the worker at the first page load. The browser fetches
-     either `/favicon.ico` or the worker's own script to check for an update.
-     Both get scrip's 404 page with the header, and the next page comes from
-     scrip. A worker that passed pages through from scrip was also dropped,
-     but the page load it was handling never finished; the reader's next load
-     worked.
-   - Firefox deletes the worker's registration at the first page load, when
-     its update check gets the 404 page with the header. A worker that answers
-     pages from its own cache keeps answering, in new tabs too, until Firefox
-     is restarted; after that it is gone. A worker that passed pages through
-     from scrip was dropped at once.
+5. Know what step 3 does about a service worker. We checked on 127.0.0.1 in
+   headless Chromium 152 and Firefox 155 on Linux, with a worker whose script
+   sat at `/sw.js`, `/assets/sw.js` or `/raw/sw.js`, none of which scrip
+   serves:
+   - Chromium drops the worker within seconds of the first page load. The
+     browser fetches either `/favicon.ico` or the worker's own script to check
+     for an update, both get scrip's 404 with the header, and the next page
+     comes from scrip. A page load that was under way when the worker went
+     can hang: it happened with a worker that passed pages through from scrip,
+     and once with a worker that answered from its own cache. The reader's
+     next load worked.
+   - Firefox deletes the worker's registration within seconds of the first
+     page load, when its update check gets the 404 with the header. A worker
+     that answers pages from its own cache keeps answering, in new tabs too,
+     until Firefox is restarted; after that it is gone. A worker that passed
+     pages through from scrip was dropped at once.
    - Without the header, the 404 alone removed nothing in either browser. The
      worker kept answering, in Firefox across a restart too.
    - We could not check Safari, any mobile browser, or a browser with a

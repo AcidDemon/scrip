@@ -68,10 +68,11 @@ pub struct Config {
     /// Shown on the landing page for takedowns and abuse. Unset hides the
     /// contact line entirely rather than printing an empty link.
     pub contact_email: Option<String>,
-    /// Goes into the tag of the vendored files' URLs. Raising it moves all of
-    /// them, so no browser keeps a copy it was served before the raise.
+    /// Goes into the tag of the vendored files' URLs. Changing it moves all of
+    /// them, so no browser keeps a copy it was served before the change.
     pub asset_epoch: u64,
-    /// Sends `Clear-Site-Data: "cache", "storage"` with every HTML page.
+    /// Sends `Clear-Site-Data: "cache", "storage"` with every response but a
+    /// vendored file under the current tag.
     pub clear_site_data: bool,
 }
 

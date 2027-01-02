@@ -495,9 +495,14 @@ This origin serves anonymous hostile content, so the viewer is built defensively
   URL path is the decryption key, and a default policy would hand it to every
   host a paste links out to
 - `X-Content-Type-Options: nosniff` on every response, no exceptions
-- `Clear-Site-Data: "cache", "storage"` on every HTML response, the 404 page
-  included, while `clear_site_data` is on, and on nothing else. It is for the
-  weeks after a break-in; see "After a break-in" in `SECURITY.md`
+- `Clear-Site-Data: "cache", "storage"` on every response while
+  `clear_site_data` is on, except a vendored file that answers under the
+  current tag. It is for the weeks after a break-in; see "After a break-in" in
+  `SECURITY.md`. A worker planted then can have its script at any address,
+  and it goes only when its update check meets the header, so every answer
+  carries it: pages, `/raw`, `/assets/`, every 404, and the 503 and 504. The
+  current tag is left out because nobody knew it before the new epoch, so no
+  planted script sits under it
 - no service worker: nothing under `assets/` mentions one, and a test keeps it
   that way. A worker registered during a break-in would answer this origin's
   pages from the browser, past any clean-up of the server

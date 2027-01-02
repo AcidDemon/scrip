@@ -42,7 +42,8 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; conn
 /// nothing else.
 const WORKER_CSP: &str = "default-src 'none'; script-src 'self'";
 const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), publickey-credentials-get=(), publickey-credentials-create=()";
-/// Sent with every HTML page while `clear_site_data` is on.
+/// Sent with every response while `clear_site_data` is on, see
+/// `security_headers`.
 const CLEAR_SITE_DATA: &str = r#""cache", "storage""#;
 
 const LANDING: &str = include_str!("../assets/index.html");
@@ -161,7 +162,10 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .layer(middleware::from_fn_with_state(ctx.clone(), conn_permit))
         // Apply headers outside the other middleware so its 503 and 504
         // responses receive them too.
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(
+            ctx.clone(),
+            security_headers,
+        ))
         .with_state(ctx)
 }
 
@@ -240,13 +244,34 @@ pub fn serve(
     })
 }
 
+/// Set by `vendored` on a file it serves under the current tag: the one
+/// response that never carries `Clear-Site-Data`.
+#[derive(Clone, Copy)]
+struct KeepSiteData;
+
 /// Adds nosniff and no-referrer to every response. Encrypted paste URLs
 /// contain key material, so they must not be sent in Referer headers.
-async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
+///
+/// While `clear_site_data` is on, `Clear-Site-Data` asks the browser to
+/// empty this origin's cache and storage, a service worker included. It goes
+/// on every response, because a worker planted in a break-in can have its
+/// script at any address, and its update check has to meet the header there.
+/// A vendored file under the current tag is left out: nobody knew that tag
+/// before the new epoch, so no planted script sits under it. What browsers
+/// do with the header is in "After a break-in" in SECURITY.md.
+async fn security_headers(
+    State(ctx): State<Arc<Ctx>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
     let mut res = next.run(req).await;
+    let keep = res.extensions().get::<KeepSiteData>().is_some();
     let h = res.headers_mut();
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    if ctx.config.clear_site_data && !keep {
+        h.insert("clear-site-data", CLEAR_SITE_DATA.parse().unwrap());
+    }
     res
 }
 
@@ -290,12 +315,8 @@ async fn conn_permit(
     next.run(req).await
 }
 
-/// Every HTML page goes out through here, the 404 page too. While
-/// `clear_site_data` is on, `Clear-Site-Data` asks the browser to empty this
-/// origin's cache and storage, a service worker included. What browsers do
-/// with it is in "After a break-in" in SECURITY.md.
-fn html(ctx: &Ctx, status: StatusCode, body: impl Into<Body>) -> Response {
-    let mut res = Response::builder()
+fn html(status: StatusCode, body: impl Into<Body>) -> Response {
+    Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache")
@@ -304,11 +325,9 @@ fn html(ctx: &Ctx, status: StatusCode, body: impl Into<Body>) -> Response {
         .header(header::X_FRAME_OPTIONS, "DENY")
         // The viewer needs none of these, so a script that gets past the CSP
         // shouldn't be able to prompt for them either.
-        .header("permissions-policy", PERMISSIONS_POLICY);
-    if ctx.config.clear_site_data {
-        res = res.header("clear-site-data", CLEAR_SITE_DATA);
-    }
-    res.body(body.into()).unwrap()
+        .header("permissions-policy", PERMISSIONS_POLICY)
+        .body(body.into())
+        .unwrap()
 }
 
 /// Host part of base_url, for the netcat line on the landing page.
@@ -539,7 +558,6 @@ async fn landing(State(ctx): State<Arc<Ctx>>) -> Response {
     );
     let page = part(&page, "plain-http", c.base_url.starts_with("http://"));
     html(
-        &ctx,
         StatusCode::OK,
         page.replace("{base_url}", &c.base_url)
             .replace("{host}", base_host(&c.base_url))
@@ -649,6 +667,7 @@ async fn vendored(
     match VENDORED.iter().find(|(name, _, _)| *name == file) {
         Some((name, mime, body)) if tag == ctx.pages.vendored_tag => {
             let mut res = asset_response(mime, body);
+            res.extensions_mut().insert(KeepSiteData);
             if *name == "hlworker.js" {
                 res.headers_mut().insert(
                     header::CONTENT_SECURITY_POLICY,
@@ -663,7 +682,7 @@ async fn vendored(
 
 async fn view(State(ctx): State<Arc<Ctx>>, Path(slug): Path<String>, _gate: ReadGate) -> Response {
     if !valid_slug(&slug) {
-        return html(&ctx, StatusCode::NOT_FOUND, NOT_FOUND_PAGE);
+        return html(StatusCode::NOT_FOUND, NOT_FOUND_PAGE);
     }
     let st = ctx.store.clone();
     let s = db_slug(&slug);
@@ -673,12 +692,11 @@ async fn view(State(ctx): State<Arc<Ctx>>, Path(slug): Path<String>, _gate: Read
         // rows get the copy that waits for a click instead. The slug passed
         // valid_slug above, so it is safe in the form's action.
         Ok(Ok(Some(true))) => html(
-            &ctx,
             StatusCode::OK,
             ctx.pages.burn_shell.replace("{slug}", &slug),
         ),
-        Ok(Ok(Some(false))) => html(&ctx, StatusCode::OK, ctx.pages.shell.clone()),
-        Ok(Ok(None)) => html(&ctx, StatusCode::NOT_FOUND, NOT_FOUND_PAGE),
+        Ok(Ok(Some(false))) => html(StatusCode::OK, ctx.pages.shell.clone()),
+        Ok(Ok(None)) => html(StatusCode::NOT_FOUND, NOT_FOUND_PAGE),
         _ => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
     }
 }

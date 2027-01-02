@@ -899,25 +899,36 @@ fn http_slow_header_client_is_cut_by_the_header_timeout() {
 
 #[test]
 fn request_timeout_returns_504() {
-    let sv = start_with_env("", &[], &[("SCRIP_TEST_REQUEST_TIMEOUT_SECS", "1")]);
-    let mut s = TcpStream::connect(("127.0.0.1", sv.http_port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    s.write_all(b"POST / HTTP/1.1\r\nHost: e2e.local\r\nContent-Length: 100\r\n\r\n")
-        .unwrap();
-    s.write_all(&[b'x'; 10]).unwrap(); // only 10 of the promised 100 bytes; hold the rest
-    let t0 = Instant::now();
-    let mut buf = Vec::new();
-    s.read_to_end(&mut buf).unwrap();
-    assert!(
-        t0.elapsed() < Duration::from_secs(5),
-        "504 never arrived within the shortened request timeout window"
-    );
-    let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
-    assert!(head.starts_with("http/1.1 504"), "response: {head:?}");
-    assert!(
-        head.contains("x-content-type-options: nosniff"),
-        "response: {head:?}"
-    );
+    for clear_site_data in [false, true] {
+        let sv = start_with_env(
+            &format!("clear_site_data = {clear_site_data}\n"),
+            &[],
+            &[("SCRIP_TEST_REQUEST_TIMEOUT_SECS", "1")],
+        );
+        let mut s = TcpStream::connect(("127.0.0.1", sv.http_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.write_all(b"POST / HTTP/1.1\r\nHost: e2e.local\r\nContent-Length: 100\r\n\r\n")
+            .unwrap();
+        s.write_all(&[b'x'; 10]).unwrap(); // only 10 of the promised 100 bytes; hold the rest
+        let t0 = Instant::now();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "504 never arrived within the shortened request timeout window"
+        );
+        let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 504"), "response: {head:?}");
+        assert!(
+            head.contains("x-content-type-options: nosniff"),
+            "response: {head:?}"
+        );
+        assert_eq!(
+            head.contains("clear-site-data: \"cache\", \"storage\""),
+            clear_site_data,
+            "response: {head:?}"
+        );
+    }
 }
 
 /// Checks the drain deadline by trickling bytes without closing the client's

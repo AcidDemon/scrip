@@ -2368,90 +2368,109 @@ async fn the_vendored_tag_holds_the_epoch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn clear_site_data_goes_on_html_pages_only_while_switched_on() {
+async fn clear_site_data_goes_on_every_response_but_a_current_vendored_file() {
+    const VENDORED_FILES: [&str; 10] = [
+        "hl.js",
+        "nix.js",
+        "theme-github-light.css",
+        "theme-github-dark.css",
+        "theme-solarized-light.css",
+        "theme-solarized-dark.css",
+        "theme-nord.css",
+        "theme-catppuccin-latte.css",
+        "theme-catppuccin-mocha.css",
+        "hlworker.js",
+    ];
+    let get_req = |path: &str| format!("GET {path} HTTP/1.0\r\nHost: t.local\r\n\r\n");
     for on in [true, false] {
-        let sv = serve(|c| c.clear_site_data = on).await;
+        let sv = serve(|c| {
+            c.clear_site_data = on;
+            c.max_conns = 1;
+        })
+        .await;
         let (_, _, body) = post(sv.port, b"hello", "");
         let slug = slug_of(&body);
         let (_, _, body) = post_path(sv.port, "/?burn=1", b"secret");
         let burn = slug_of(&body);
-
-        // the landing page, the viewer, the burn page, and the 404 page for
-        // a slug that is missing and for one that cannot be a slug
-        for path in [
-            "/",
-            &format!("/{slug}"),
-            &format!("/{burn}"),
-            "/nosuch1",
-            "/sw.js",
-        ] {
-            let (_, h, _) = get(sv.port, path);
-            assert!(h["content-type"].starts_with("text/html"), "{path}");
-            let want = on.then_some(r#""cache", "storage""#);
-            assert_eq!(
-                h.get("clear-site-data").map(String::as_str),
-                want,
-                "{path} with clear_site_data = {on}"
-            );
-        }
-
         let tag = sv.ctx.pages.vendored_tag.clone();
-        let mut others: Vec<(String, String)> = [
-            format!("/raw/{slug}"),
-            format!("/raw/{burn}"),
-            "/raw/nosuch1".into(),
-            "/healthz".into(),
-            "/assets/view.js".into(),
-            "/assets/scrip".into(),
-            "/assets/nope.js".into(),
-            format!("/assets/{tag}/nope.js"),
-            "/assets/0000000000000000/hl.js".into(),
-            "/a/b/c".into(),
+
+        // (request, what it is, status it must get)
+        let mut all: Vec<(String, String, u16)> = [
+            ("/".to_string(), 200),
+            (format!("/{slug}"), 200),
+            (format!("/{burn}"), 200),
+            ("/nosuch1".into(), 404),
+            ("/sw.js".into(), 404),
+            (format!("/raw/{slug}"), 200),
+            (format!("/raw/{burn}"), 200),
+            ("/raw/nosuch1".into(), 404),
+            ("/raw/sw.js".into(), 404),
+            ("/healthz".into(), 200),
+            ("/assets/view.js".into(), 200),
+            ("/assets/scrip".into(), 200),
+            ("/assets/sw.js".into(), 404),
+            (format!("/assets/{tag}/sw.js"), 404),
+            // a second slash: no route has this many parts
+            ("/a/b/c".into(), 404),
+            ("/raw/x/sw.js".into(), 404),
+            ("//sw.js".into(), 404),
         ]
         .into_iter()
-        .map(|path| {
-            (
-                format!("GET {path} HTTP/1.0\r\nHost: t.local\r\n\r\n"),
-                path,
-            )
-        })
+        .map(|(path, st)| (get_req(&path), path, st))
         .collect();
-        for file in [
-            "hl.js",
-            "nix.js",
-            "theme-github-light.css",
-            "theme-github-dark.css",
-            "theme-solarized-light.css",
-            "theme-solarized-dark.css",
-            "theme-nord.css",
-            "theme-catppuccin-latte.css",
-            "theme-catppuccin-mocha.css",
-            "hlworker.js",
-        ] {
-            let path = format!("/assets/{tag}/{file}");
-            others.push((
-                format!("GET {path} HTTP/1.0\r\nHost: t.local\r\n\r\n"),
-                path,
-            ));
+        for file in VENDORED_FILES {
+            // an old tag, and the tag of another epoch
+            for old in ["0000000000000000".to_string(), scrip::http::vendored_tag(7)] {
+                let path = format!("/assets/{old}/{file}");
+                all.push((get_req(&path), path, 404));
+            }
         }
-        for (path, body) in [("/", ""), ("/", "x"), ("/raw/nosuch1", "")] {
-            others.push((
+        for (path, body, st) in [("/", "", 400), ("/", "x", 200), ("/raw/nosuch1", "", 404)] {
+            all.push((
                 format!(
                     "POST {path} HTTP/1.0\r\nHost: t.local\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 ),
                 format!("POST {path}"),
+                st,
             ));
         }
-        others.push((
+        all.push((
             format!("DELETE /{slug} HTTP/1.0\r\nHost: t.local\r\nX-Delete-Token: no\r\n\r\n"),
             format!("DELETE /{slug}"),
+            404,
         ));
-        for (raw, what) in &others {
+        all.push((
+            "PUT / HTTP/1.0\r\nHost: t.local\r\n\r\n".into(),
+            "PUT /".into(),
+            405,
+        ));
+        let want = on.then_some(r#""cache", "storage""#);
+        for (raw, what, want_st) in &all {
             let (st, h, _) = request(sv.port, raw, b"");
-            assert_ne!(st, 0);
-            assert_eq!(h.get("clear-site-data"), None, "{what} ({st})");
+            assert_eq!(st, *want_st, "{what}");
+            assert_eq!(
+                h.get("clear-site-data").map(String::as_str),
+                want,
+                "{what} ({st}) with clear_site_data = {on}"
+            );
         }
+
+        // The one response without it: a vendored file under the current tag.
+        for file in VENDORED_FILES {
+            let path = format!("/assets/{tag}/{file}");
+            let (st, h, _) = get(sv.port, &path);
+            assert_eq!(st, 200, "{path}");
+            assert_eq!(h.get("clear-site-data"), None, "{path}");
+        }
+
+        // The 503 the connection middleware builds carries it too. The 504
+        // is in e2e.rs, as its deadline comes from the environment.
+        let permit = sv.ctx.conn_sem.clone().try_acquire_owned().unwrap();
+        let (st, h, _) = get(sv.port, &format!("/assets/{tag}/hl.js"));
+        assert_eq!(st, 503);
+        assert_eq!(h.get("clear-site-data").map(String::as_str), want);
+        drop(permit);
     }
 }
 
