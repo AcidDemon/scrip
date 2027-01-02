@@ -37,6 +37,8 @@ header { padding: 2.5rem 0 2rem; border-bottom: 1px solid var(--rule); }
   -webkit-background-clip: text; background-clip: text;
   -webkit-text-fill-color: transparent;
 }
+/* The same banner for phones, whose fonts draw the block characters at other
+   widths. */
 .banner-svg { display: none; }
 .banner-svg stop { stop-color: var(--g1); }
 .banner-svg stop + stop { stop-color: var(--g2); }
