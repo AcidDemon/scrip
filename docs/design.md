@@ -314,8 +314,8 @@ GET  /<slug>        viewer shell, text/html; for a burn paste a copy that
 GET  /raw/<slug>    text/plain; charset=utf-8, plus X-Scrip-Expires with the
                     expiry in Unix seconds, X-Scrip-Burn: 1 on the read that
                     deletes a burn paste, X-Scrip-Incomplete: idle or
-                    deadline when a timeout ended the TCP upload, and
-                    X-Scrip-Lang with the language the uploader named, and
+                    deadline when a timeout ended the TCP upload, X-Scrip-Lang
+                    with the language the uploader named, and
                     X-Scrip-Truncated: 1 when a slice hit the 10,000-line cap;
                     HEAD sends none of them
 POST /raw/<slug>    the same as GET; the button of a burn paste sends it
@@ -346,12 +346,13 @@ selects lines counted from 1 with both ends included; `grep` is a
 case-sensitive byte comparison after percent-decoding, 1 to 256 bytes. Lines
 end at LF; a CR before it stays part of the line, and a line keeps its LF,
 or its last line has none. With both, the range is applied first and grep
-keeps the matching lines inside it. A bad value is a 400 with a fixed text
-and a repeated key is a 400; unknown keys are ignored. `HEAD` ignores the
-query. The answer is capped at 10,000 lines and sets `X-Scrip-Truncated: 1`
-when another line matched. Nothing selected is an empty 200. The cut follows
-`unsealed`, so a token-length slug is sliced after decryption. The query is
-parsed after `ReadGate`, so the gate still answers before a malformed query.
+keeps the matching lines inside it. A bad value is a 400 with a fixed text,
+and `lines` or `grep` given twice is a 400; unknown keys are ignored. `HEAD`
+ignores the query. The answer is capped at 10,000 lines and sets
+`X-Scrip-Truncated: 1` when another line matched. Nothing selected is an
+empty 200. The cut follows `unsealed`, so a token-length slug is sliced after
+decryption. The query is parsed after `ReadGate`, so the gate still answers
+before a malformed query.
 
 A `POST /` whose `Content-Type` is `multipart/form-data`, in any letter case,
 is what `curl -F file=@x` sends, and scrip stores the data of its one part. The

@@ -2371,6 +2371,10 @@ async fn raw_slice_cap_is_10000_lines() {
         assert_eq!(h["x-scrip-truncated"], "1", "{query}");
         assert_eq!(raw, "x\n".repeat(10_000).as_bytes(), "{query}");
     }
+    let (st, h, raw) = get(sv.port, &format!("/raw/{slug}"));
+    assert_eq!(st, 200, "plain read");
+    assert!(!h.contains_key("x-scrip-truncated"), "plain read: {h:?}");
+    assert_eq!(raw, "x\n".repeat(10_001).as_bytes(), "plain read");
 
     let (_, _, body) = post(sv.port, "x\n".repeat(10_000).as_bytes(), "");
     let slug = slug_of(&body);
@@ -2405,7 +2409,11 @@ async fn raw_bad_query_values_are_400() {
     }
     let bad_grep = "bad grep: give 1 to 256 characters to look for\n";
     let too_long = "a".repeat(257);
-    for query in ["?grep=".to_string(), format!("?grep={too_long}")] {
+    for query in [
+        "?grep=".to_string(),
+        format!("?grep={too_long}"),
+        "?grep=one&grep=two".to_string(),
+    ] {
         let (st, _, body) = get(sv.port, &format!("/raw/{slug}{query}"));
         assert_eq!(st, 400, "{query}");
         assert_eq!(String::from_utf8_lossy(&body), bad_grep, "{query}");
@@ -2414,8 +2422,10 @@ async fn raw_bad_query_values_are_400() {
     assert_eq!(st, 200, "a 256-byte grep is accepted");
     let (st, _, _) = get(sv.port, &format!("/raw/{slug}?lines=999999999"));
     assert_eq!(st, 200, "9 digits per number are accepted");
-    let (st, _, _) = get(sv.port, &format!("/raw/{slug}?foo=1&foo=2"));
-    assert_eq!(st, 400, "a repeated unknown key is a 400");
+    let (st, h, body) = get(sv.port, &format!("/raw/{slug}?foo=1&foo=2"));
+    assert_eq!(st, 200, "a repeated unknown key is ignored");
+    assert_eq!(body, b"one\ntwo\n");
+    assert!(!h.contains_key("x-scrip-truncated"), "{h:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2424,6 +2434,9 @@ async fn raw_grep_decodes_bytes_and_plus() {
     let (_, _, body) = post(sv.port, b"a\xffb\na b\n", "");
     let slug = slug_of(&body);
     let (st, _, raw) = get(sv.port, &format!("/raw/{slug}?grep=%FF"));
+    assert_eq!(st, 200);
+    assert_eq!(raw, b"a\xffb\n");
+    let (st, _, raw) = get(sv.port, &format!("/raw/{slug}?grep=%ff"));
     assert_eq!(st, 200);
     assert_eq!(raw, b"a\xffb\n");
     let (st, _, raw) = get(sv.port, &format!("/raw/{slug}?grep=a+b"));

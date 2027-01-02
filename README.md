@@ -127,11 +127,11 @@ without one goes out without one.
 spaces or sign, with `A` at least 1 and `B` at least `A`. `grep` takes 1 to 256
 bytes after percent-decoding. Anything else is a 400 with
 `bad lines: use lines=120-180 or lines=42` or
-`bad grep: give 1 to 256 characters to look for`, and a key given twice is a
-400. A range past the end stops at the last line, and nothing selected is an
-empty 200. An answer stops at 10,000 lines, adding `X-Scrip-Truncated: 1` when
-more lines were selected. `HEAD` ignores the query, and unknown query keys are
-ignored.
+`bad grep: give 1 to 256 characters to look for`, and `lines` or `grep` given
+twice is a 400. A range past the end stops at the last line, and nothing
+selected is an empty 200. An answer stops at 10,000 lines, adding
+`X-Scrip-Truncated: 1` when more lines were selected. `HEAD` ignores the query,
+and unknown query keys are ignored.
 Burn pastes are read whole: asking for `?lines` or `?grep` on a burn paste
 answers 400 `burn pastes are read whole: drop ?lines and ?grep` and leaves the
 paste unread. A bad query does not consume it either.

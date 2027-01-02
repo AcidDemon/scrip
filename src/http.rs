@@ -665,7 +665,6 @@ impl RawQuery {
 enum RawQueryError {
     BadLines,
     BadGrep,
-    Duplicate,
 }
 
 /// Parses the raw query bytes rather than UTF-8 text, so `grep` keeps any
@@ -675,7 +674,8 @@ fn parse_raw_query(query: Option<&str>) -> Result<RawQuery, RawQueryError> {
     let Some(query) = query else {
         return Ok(out);
     };
-    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut seen_lines = false;
+    let mut seen_grep = false;
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
@@ -683,18 +683,19 @@ fn parse_raw_query(query: Option<&str>) -> Result<RawQuery, RawQueryError> {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode(key.as_bytes());
         let value = percent_decode(value.as_bytes());
-        if seen.contains(&key) {
-            return Err(match key.as_slice() {
-                b"lines" => RawQueryError::BadLines,
-                b"grep" => RawQueryError::BadGrep,
-                _ => RawQueryError::Duplicate,
-            });
-        }
         match key.as_slice() {
             b"lines" => {
+                if seen_lines {
+                    return Err(RawQueryError::BadLines);
+                }
+                seen_lines = true;
                 out.lines = Some(parse_lines(&value).ok_or(RawQueryError::BadLines)?);
             }
             b"grep" => {
+                if seen_grep {
+                    return Err(RawQueryError::BadGrep);
+                }
+                seen_grep = true;
                 if value.is_empty() || value.len() > MAX_GREP_BYTES {
                     return Err(RawQueryError::BadGrep);
                 }
@@ -702,7 +703,6 @@ fn parse_raw_query(query: Option<&str>) -> Result<RawQuery, RawQueryError> {
             }
             _ => {}
         }
-        seen.push(key);
     }
     Ok(out)
 }
@@ -870,9 +870,7 @@ async fn raw(
         let st = ctx.store.clone();
         let id = db_slug(&slug);
         return match tokio::task::spawn_blocking(move || st.burn_status(&id)).await {
-            Ok(Ok(Some(_))) => {
-                raw_response(Vec::new(), EndReason::Eof, None, false, None, false)
-            }
+            Ok(Ok(Some(_))) => raw_response(Vec::new(), EndReason::Eof, None, false, None, false),
             Ok(Ok(None)) => text(StatusCode::NOT_FOUND, "not found\n".into()),
             _ => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
         };
@@ -883,9 +881,6 @@ async fn raw(
         Ok(q) => q,
         Err(RawQueryError::BadLines) => return text(StatusCode::BAD_REQUEST, BAD_LINES.into()),
         Err(RawQueryError::BadGrep) => return text(StatusCode::BAD_REQUEST, BAD_GREP.into()),
-        Err(RawQueryError::Duplicate) => {
-            return text(StatusCode::BAD_REQUEST, "duplicate query key\n".into())
-        }
     };
     let slice = query.slices();
     if slice {
@@ -900,20 +895,23 @@ async fn raw(
         }
     }
     // Burn rows first: an atomic claim that only ever succeeds once. Normal
-    // rows fall through to the plain read below.
-    let st = ctx.store.clone();
-    let id = db_slug(&slug);
-    match tokio::task::spawn_blocking(move || st.claim_burn_stored(&id)).await {
-        Ok(Ok(Some(p))) => {
-            return match unsealed(&slug, p.body) {
-                Some(plain) => {
-                    raw_response(plain, p.ended, Some(p.expires_at), true, p.lang, false)
+    // rows fall through to the plain read below. A slice has already checked
+    // burn_status and never claims.
+    if !slice {
+        let st = ctx.store.clone();
+        let id = db_slug(&slug);
+        match tokio::task::spawn_blocking(move || st.claim_burn_stored(&id)).await {
+            Ok(Ok(Some(p))) => {
+                return match unsealed(&slug, p.body) {
+                    Some(plain) => {
+                        raw_response(plain, p.ended, Some(p.expires_at), true, p.lang, false)
+                    }
+                    None => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
                 }
-                None => text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
             }
+            Ok(Ok(None)) => {}
+            _ => return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
         }
-        Ok(Ok(None)) => {}
-        _ => return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n".into()),
     }
     let st = ctx.store.clone();
     let id = db_slug(&slug);
@@ -1420,6 +1418,18 @@ mod tests {
             fn line_parser_never_panics(input in prop::collection::vec(any::<u8>(), 0..64)) {
                 let _ = parse_lines(&input);
             }
+
+            #[test]
+            fn raw_query_parser_never_panics(input in prop::collection::vec(any::<char>(), 0..64)) {
+                let query: String = input.into_iter().collect();
+                let _ = parse_raw_query(Some(&query));
+            }
+        }
+
+        #[test]
+        fn short_percent_escapes_do_not_panic() {
+            assert!(parse_raw_query(Some("grep=%4")).is_ok());
+            assert!(parse_raw_query(Some("grep=%")).is_ok());
         }
     }
 
