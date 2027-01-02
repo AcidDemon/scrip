@@ -303,8 +303,8 @@ keeps it out of both. scrip itself hands the key to age on standard input
 only, and keeps it out of the environment of the programs it starts. A shell
 trace still prints the key to stderr: `sh -x scrip …` does, and so does an
 exported `SHELLOPTS=xtrace` under bash. `sh -a scrip …`, or an exported
-`SHELLOPTS=allexport` under bash, passes the key to every program scrip
-starts.
+`SHELLOPTS=allexport` under bash, passes the key, the delete tokens and the
+links to every program scrip starts.
 
 `scrip get` of a burn paste consumes it, like any other read. If the paste
 then cannot be decrypted, with a wrong key or without age for example, scrip

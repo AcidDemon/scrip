@@ -18,8 +18,10 @@
 # printf as one.
 set -eu
 # A variable that comes in from the environment keeps its export flag, so a
-# key or a link put in one would reach every program the script starts.
-unset key made frag line bare
+# key, a token or a link put in one would reach every program the script
+# starts.
+unset key made frag line bare \
+  token unsaved kept url slug out reply fields to s t e rest
 
 # The server writes its own address between these quotes when it serves
 # this file. Left empty, the script needs SCRIP_URL.

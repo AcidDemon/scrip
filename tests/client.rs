@@ -1098,6 +1098,157 @@ async fn no_program_gets_the_key_in_its_environment() {
     check("get with the link on standard input", &["curl", "age"]);
 }
 
+#[test]
+fn no_program_gets_a_token_or_a_link_in_its_environment() {
+    // A slug and two delete tokens that nothing else in the environment or
+    // the paths of a run holds.
+    const SLUG: &str = "u7tq2ex9ot4ue6wz";
+    const PASTE_TOKEN: &str = "e7d3c9b1a5f2e8d4c6b0a9f3e1d7c5b2";
+    const OTHER_TOKEN: &str = "5e0d8c2b7a1f9e3d6c4b8a2f0e5d9c1b";
+    if skip("no_program_gets_a_token_or_a_link_in_its_environment") {
+        return;
+    }
+    let mut user = User::new(0);
+    // The line of another paste, which every save carries over.
+    user.seed(&format!("keep1 {OTHER_TOKEN} {}\n", far()));
+    // One answer for the upload, the DELETE of rm and the GET of get.
+    let body = reply(&[
+        format!("https://t.local/{SLUG}"),
+        format!("https://t.local/raw/{SLUG}"),
+        PASTE_TOKEN.to_string(),
+        far().to_string(),
+    ]);
+    let fake = FakeServer::new(200, body.clone());
+    user.url = Some(fake.url());
+    // Every program the script runs goes through a shim that logs its name
+    // and whether its environment holds either token or the slug, yes or
+    // no. The environment itself goes nowhere.
+    let log = user.dir.path().join("env.log");
+    let shims = user.dir.path().join("shims");
+    std::fs::create_dir(&shims).unwrap();
+    for tool in TOOLS {
+        let Some(real) = which(tool, &user.path) else {
+            continue;
+        };
+        let shim = shims.join(tool);
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$(export -p)\" in\n\
+                 *{PASTE_TOKEN}* | *{OTHER_TOKEN}* | *{SLUG}*) held=yes ;;\n\
+                 *) held=no ;;\n\
+                 esac\n\
+                 printf '%s %s\\n' {tool} \"$held\" >>'{}'\n\
+                 exec '{}' \"$@\"\n",
+                log.display(),
+                real.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut path = OsString::from(&shims);
+    path.push(":");
+    path.push(&user.path);
+    user.path = path;
+    // The user's environment holds every name the script unsets.
+    let run = |args: &[&str], input: &[u8]| {
+        let mut cmd = user.command(Path::new(SCRIPT_PATH), args);
+        for name in [
+            "key", "made", "frag", "line", "bare", "token", "unsaved", "kept", "url", "slug",
+            "out", "reply", "fields", "to", "s", "t", "e", "rest",
+        ] {
+            cmd.env(name, "dummy");
+        }
+        let mut child = cmd.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input);
+        finish(child)
+    };
+    // A tool that sh runs itself, as mksh runs cat, starts no program, so no
+    // shim sees it.
+    let builtin = |tool: &str| {
+        let o = Command::new("sh")
+            .args(["-c", "command -v \"$1\"", "sh", tool])
+            .output()
+            .unwrap();
+        text(&o.stdout) == format!("{tool}\n")
+    };
+    // The programs of one run include `want`, less the builtins of sh. Names
+    // the ones that got a token or the slug, if any, and starts the log
+    // afresh.
+    let check = |what: &str, want: &[&str]| {
+        let started = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        for tool in want {
+            assert!(
+                started.lines().any(|l| l.split(' ').next() == Some(*tool)) || builtin(tool),
+                "{what}: no {tool} in the log:\n{started}"
+            );
+        }
+        let got: Vec<&str> = started.lines().filter(|l| !l.ends_with(" no")).collect();
+        (!got.is_empty()).then(|| format!("{what}: {}", got.join(", ")))
+    };
+    let mut leaks = Vec::new();
+
+    let url = printed_url(&run(&[], b"a paste\n"));
+    assert_eq!(url, format!("https://t.local/{SLUG}"));
+    leaks.extend(check(
+        "a paste from standard input",
+        &["curl", "sed", "cat", "date", "mkdir", "mv", "rmdir"],
+    ));
+    let o = run(&["rm", &url], b"");
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert_eq!(slugs(&user), ["keep1"]);
+    leaks.extend(check(
+        "rm",
+        &["curl", "date", "mkdir", "cat", "mv", "rmdir"],
+    ));
+    let link = format!("{}/{SLUG}", fake.url());
+    let o = run(&["get", &link], b"");
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert_eq!(o.stdout, body);
+    leaks.extend(check(
+        "get with the link as argument",
+        &["curl", "head", "grep", "cat"],
+    ));
+    let o = run(&["get"], format!("{link}\n").as_bytes());
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert_eq!(o.stdout, body);
+    leaks.extend(check(
+        "get with the link on standard input",
+        &["curl", "head", "grep", "cat"],
+    ));
+
+    if !skip_age("no_program_gets_a_token_or_a_link_in_its_environment, over -e and keep") {
+        let (url, _) = printed_link(&run(&["-e"], b"between two people\n"));
+        assert_eq!(url, format!("https://t.local/{SLUG}"));
+        leaks.extend(check("-e", &["age-keygen", "age", "curl"]));
+        // The armour that -e sent comes back as a burn paste under the same
+        // slug, for a link with a valid key that does not fit. age fails,
+        // and scrip keeps the armour.
+        let sent = fake.requests().pop().unwrap();
+        let start = sent.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let armour = sent[start..].to_vec();
+        assert!(armour.starts_with(ARMOUR), "{}", text(&armour));
+        let burn = FakeServer::with_headers(200, "X-Scrip-Burn: 1\r\n", armour.clone());
+        let link = format!("{}/{SLUG}#{}", burn.url(), new_key());
+        let o = run(&["get", &link], b"");
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        let kept = user.folder().join(format!("kept/{SLUG}.age"));
+        assert_eq!(std::fs::read(&kept).unwrap(), armour);
+        leaks.extend(check(
+            "get of a burn paste that scrip keeps",
+            &["curl", "age", "mkdir", "cat"],
+        ));
+    }
+    assert!(
+        leaks.is_empty(),
+        "a token or the slug reached the environment of\n{}",
+        leaks.join("\n")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pastes_that_end_at_once_keep_every_line() {
     if skip("pastes_that_end_at_once_keep_every_line") {
