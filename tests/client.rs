@@ -2431,6 +2431,94 @@ fn a_link_with_a_key_prints_only_an_encrypted_paste() {
     assert_eq!(fake.hits(), 2);
 }
 
+#[test]
+fn a_crlf_armour_is_an_encrypted_paste() {
+    if skip_age("a_crlf_armour_is_an_encrypted_paste") {
+        return;
+    }
+    let mut user = User::new(0);
+    let good = [
+        "https://t.local/abcd1234".to_string(),
+        "https://t.local/raw/abcd1234".to_string(),
+        TOKEN.to_string(),
+        far().to_string(),
+    ];
+    let paste = FakeServer::new(200, reply(&good));
+    user.url = Some(paste.url());
+    let plain = b"for the two ends only\n";
+    let (_, key) = printed_link(&user.run(&["-e"], plain));
+    let sent = paste.requests();
+    assert_eq!(sent.len(), 1);
+    let split = sent[0].windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let armour = sent[0][split + 4..].to_vec();
+    assert!(armour.starts_with(ARMOUR), "{}", text(&sent[0]));
+    let crlf = String::from_utf8(armour)
+        .unwrap()
+        .replace('\n', "\r\n")
+        .into_bytes();
+    assert!(crlf.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----\r\n"));
+
+    let kept = user.folder().join("kept");
+    let fetch = |fake: &FakeServer, fragment: &str| {
+        user.run(&["get", &format!("{}/abcd1234{fragment}", fake.url())], b"")
+    };
+
+    let read = FakeServer::with_headers(200, "Content-Type: text/plain\r\n", crlf.clone());
+    let o = fetch(&read, &format!("#{key}"));
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert_eq!(o.stdout, plain);
+
+    let burn = FakeServer::with_headers(200, "X-Scrip-Burn: 1\r\n", crlf.clone());
+    let o = fetch(&burn, &format!("#{key}"));
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert_eq!(o.stdout, plain);
+    assert!(!kept.exists(), "a decrypted burn paste was kept");
+
+    let no_key = "scrip: this paste is encrypted, and the link holds no key. \
+                  If it was encrypted to your key, name your key file with -i";
+    let unkeyed = FakeServer::with_headers(200, "Content-Type: text/plain\r\n", crlf.clone());
+    assert_eq!(one_error(&fetch(&unkeyed, "")), no_key);
+
+    let burned = FakeServer::with_headers(200, "X-Scrip-Burn: 1\r\n", crlf.clone());
+    let o = fetch(&burned, "");
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
+    assert_eq!(
+        text(&o.stderr),
+        format!(
+            "{no_key}\n\
+             scrip: the server no longer has this paste, so its armour is kept in {}\n",
+            kept.join("abcd1234.age").display()
+        )
+    );
+    assert_eq!(std::fs::read(kept.join("abcd1234.age")).unwrap(), crlf);
+    assert_eq!(mode(&kept.join("abcd1234.age")), 0o600);
+
+    let wrong = new_key();
+    let misfit = FakeServer::with_headers(200, "Content-Type: text/plain\r\n", crlf.clone());
+    let err = one_error(&fetch(&misfit, &format!("#{wrong}")));
+    assert!(
+        err.starts_with("scrip: cannot decrypt the paste: "),
+        "{err:?}"
+    );
+
+    let rest = &crlf[b"-----BEGIN AGE ENCRYPTED FILE-----\r\n".len()..];
+    let mut double_cr = b"-----BEGIN AGE ENCRYPTED FILE-----\r\r\n".to_vec();
+    double_cr.extend_from_slice(rest);
+    let mut space = b"-----BEGIN AGE ENCRYPTED FILE----- \n".to_vec();
+    space.extend_from_slice(rest);
+    for bad in [double_cr, space] {
+        let fake = FakeServer::with_headers(200, "Content-Type: text/plain\r\n", bad.clone());
+        assert_eq!(
+            one_error(&fetch(&fake, &format!("#{key}"))),
+            "scrip: this link holds a key, but the paste is not encrypted"
+        );
+        let o = fetch(&fake, "");
+        assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+        assert_eq!(o.stdout, bad);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_burn_paste_that_is_not_decrypted_is_kept() {
     if skip_age("a_burn_paste_that_is_not_decrypted_is_kept") {
