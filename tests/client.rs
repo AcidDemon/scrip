@@ -1040,6 +1040,124 @@ async fn an_expired_line_is_dropped_on_the_next_run() {
     assert_eq!(slugs(&user), ["keep1".to_string(), slug]);
 }
 
+/// A line of the token file in any shape other than the one this script
+/// writes is used for nothing and dropped by the next rewrite. It runs
+/// nothing, and none of its bytes reaches stdout, stderr or a request.
+#[test]
+fn a_hostile_token_file_runs_nothing_and_loses_its_bad_lines() {
+    const KEEP1: &str = "1111aaaa1111aaaa1111aaaa1111aaaa";
+    const KEEP2: &str = "2222bbbb2222bbbb2222bbbb2222bbbb";
+    const BAD: &str = "3333cccc3333cccc3333cccc3333cccc";
+    if skip("a_hostile_token_file_runs_nothing_and_loses_its_bad_lines") {
+        return;
+    }
+    let far = far();
+    let fake = FakeServer::new(
+        200,
+        reply(&[
+            "https://t.local/abcd1234".into(),
+            "https://t.local/raw/abcd1234".into(),
+            TOKEN.into(),
+            far.to_string(),
+        ]),
+    );
+    let user = User::new(fake.port);
+    let marker = user.dir.path().join("ran");
+    let m = marker.display();
+    let bad = [
+        format!("$(touch {m}) {BAD} {far}"),
+        format!("keep3 $(touch${{IFS}}{m}) {far}"),
+        format!("`touch {m}` {BAD} {far}"),
+        format!("keep3 {BAD} `touch${{IFS}}{m}`"),
+        format!("keep3;touch {m} {BAD} {far}"),
+        format!("keep3 {BAD} {far};touch${{IFS}}{m}"),
+        format!("keep3 {BAD} {far} {}", "x".repeat(100_000)),
+        format!("{} {BAD} {far}", "y".repeat(100_000)),
+        format!("keep3 {BAD} {far} too many"),
+        format!("ke/ep3 {BAD} {far}"),
+        format!("keep3 {} {far}", "g".repeat(32)),
+        format!("keep3 {} {far}", BAD.to_uppercase()),
+        // Read without -r, the backslash would join keep2's line to this one.
+        format!("keep3 {BAD} {far}\\"),
+    ];
+    let hostile = format!(
+        "keep1 {KEEP1} {far}\n{}\nkeep2 {KEEP2} {far}\n",
+        bad.join("\n")
+    );
+    // Bytes that only the bad lines have.
+    let upper = BAD.to_uppercase();
+    let traces = [
+        "touch",
+        "xxxxxxxxxx",
+        "yyyyyyyyyy",
+        "too many",
+        "ke/ep3",
+        "gggggggggg",
+        BAD,
+        &upper,
+    ];
+    let clean = |what: &str, bytes: &[u8]| {
+        for t in traces {
+            assert!(!holds(bytes, t.as_bytes()), "{t:?} in {what}");
+        }
+    };
+
+    let seeded = user.seed(&hostile);
+    let o = user.run(&[], b"a paste\n");
+    assert_eq!(printed_url(&o), "https://t.local/abcd1234");
+    clean(
+        "the output of a paste",
+        &[&o.stdout[..], &o.stderr].concat(),
+    );
+    assert_eq!(
+        std::fs::read_to_string(user.tokens()).unwrap(),
+        format!("keep1 {KEEP1} {far}\nkeep2 {KEEP2} {far}\nabcd1234 {TOKEN} {far}\n")
+    );
+
+    user.seed(&hostile);
+    let o = user.run(&["rm", "keep1"], b"");
+    assert!(
+        o.status.success() && o.stdout.is_empty() && o.stderr.is_empty(),
+        "{o:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(user.tokens()).unwrap(),
+        format!("keep2 {KEEP2} {far}\n")
+    );
+    let sent = fake.requests().pop().unwrap();
+    assert!(
+        sent.starts_with(b"DELETE /keep1 HTTP/1.1\r\n"),
+        "{}",
+        text(&sent)
+    );
+    assert!(holds(
+        &sent,
+        format!("\r\nX-Delete-Token: {KEEP1}\r\n").as_bytes()
+    ));
+
+    // Only bad lines name keep3, so it has no token, and the failed run
+    // leaves the file as it was.
+    user.seed(&hostile);
+    let o = user.run(&["rm", "keep3"], b"");
+    clean("the output of rm", &o.stderr);
+    assert_eq!(
+        one_error(&o),
+        format!(
+            "scrip: no delete token for keep3 in {}",
+            user.tokens().display()
+        )
+    );
+    assert_eq!(std::fs::read(user.tokens()).unwrap(), seeded);
+
+    assert!(!marker.exists(), "a line of the token file ran");
+    assert_eq!(fake.hits(), 2);
+    for req in fake.requests() {
+        clean("a request", &req);
+        assert!(!holds(&req, b"keep3") && !holds(&req, KEEP2.as_bytes()));
+    }
+    assert_eq!(entries(&user.folder()), ["tokens"]);
+}
+
 #[test]
 fn a_fake_reply_cannot_run_anything() {
     if skip("a_fake_reply_cannot_run_anything") {
@@ -1101,6 +1219,72 @@ fn a_fake_reply_cannot_run_anything() {
     user.url = Some(fake.url());
     assert_eq!(printed_url(&user.run(&[&file], b"")), good[0]);
     assert_eq!(slugs(&user), ["keep1", "abcd1234"]);
+}
+
+/// curl reads ~/.curlrc unless -q comes first, and a .curlrc can add a
+/// request, a header or a proxy, or send the reply to a file. Every curl of
+/// the script starts with -q, so a paste, rm and get send the same requests
+/// with one.
+#[test]
+fn a_curlrc_changes_no_request() {
+    if skip("a_curlrc_changes_no_request") {
+        return;
+    }
+    let answer = reply(&[
+        "https://t.local/abcd1234".into(),
+        "https://t.local/raw/abcd1234".into(),
+        TOKEN.into(),
+        far().to_string(),
+    ]);
+    let ours = FakeServer::new(200, answer.clone());
+    let elsewhere = FakeServer::new(200, answer.clone());
+    let user = User::new(ours.port);
+    let written = user.dir.path().join("written");
+    std::fs::write(
+        user.home().join(".curlrc"),
+        format!(
+            "url = \"{e}/stolen\"\nheader = \"X-From-Curlrc: 1\"\n\
+             output = \"{w}\"\nproxy = \"{e}\"\n",
+            e = elsewhere.url(),
+            w = written.display()
+        ),
+    )
+    .unwrap();
+
+    let link = format!("{}/abcd1234", ours.url());
+    assert_eq!(
+        printed_url(&user.run(&[], b"a paste\n")),
+        "https://t.local/abcd1234"
+    );
+    let o = user.run(&["get", &link], b"");
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert_eq!(o.stdout, answer);
+    let o = user.run(&["rm", &link], b"");
+    assert!(
+        o.status.success() && o.stdout.is_empty() && o.stderr.is_empty(),
+        "{o:?}"
+    );
+    assert!(slugs(&user).is_empty());
+
+    assert_eq!(elsewhere.hits(), 0, "a request went where the .curlrc says");
+    assert!(!written.exists(), "curl wrote where the .curlrc says");
+    let sent: Vec<String> = ours.requests().iter().map(|r| text(r)).collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(sent[0].starts_with("POST / HTTP/1.1\r\n"), "{}", sent[0]);
+    assert!(sent[0].ends_with("\r\n\r\na paste\n"), "{}", sent[0]);
+    assert!(
+        sent[1].starts_with("GET /raw/abcd1234 HTTP/1.1\r\n"),
+        "{}",
+        sent[1]
+    );
+    assert!(
+        sent[2].starts_with("DELETE /abcd1234 HTTP/1.1\r\n"),
+        "{}",
+        sent[2]
+    );
+    for s in &sent {
+        assert!(!s.contains("X-From-Curlrc") && !s.contains("stolen"), "{s}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1657,6 +1841,32 @@ async fn tokens_go_under_home_without_an_absolute_xdg_state_home() {
         assert_eq!(mode(&user.tokens()), 0o600);
         assert!(!user.work().join("relative").exists());
     }
+}
+
+/// A state folder that exists with mode 755, made by hand or by another
+/// program, is private after one run: a paste, get or rm.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_folder_of_mode_755_is_700_after_one_run() {
+    if skip("a_state_folder_of_mode_755_is_700_after_one_run") {
+        return;
+    }
+    let sv = server().await;
+    let user = User::new(sv.port);
+    let open = |user: &User| {
+        std::fs::set_permissions(user.folder(), Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mode(&user.folder()), 0o755);
+    };
+    std::fs::create_dir_all(user.folder()).unwrap();
+    open(&user);
+    let url = printed_url(&user.run(&[], b"x\n"));
+    assert_eq!(mode(&user.folder()), 0o700, "after a paste");
+    open(&user);
+    let o = user.run(&["get", &local(&url, sv.port)], b"");
+    assert_eq!(o.stdout, b"x\n", "{o:?}");
+    assert_eq!(mode(&user.folder()), 0o700, "after get");
+    open(&user);
+    assert!(user.run(&["rm", &slug_of(&url)], b"").status.success());
+    assert_eq!(mode(&user.folder()), 0o700, "after rm");
 }
 
 #[tokio::test(flavor = "multi_thread")]
