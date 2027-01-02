@@ -358,6 +358,8 @@ async function openPaste({
     workers,
     tick: timers.tick,
     body: context.document.body,
+    // Runs code in the page's realm, whose built-ins view.js uses.
+    evaluate: (code) => vm.runInContext(code, context),
   };
 }
 

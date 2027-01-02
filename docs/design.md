@@ -452,6 +452,15 @@ This origin serves anonymous hostile content, so the viewer is built defensively
   Plain rows, ANSI colours and all other paste text go in through
   `textContent`. The page terminates a worker whose pass takes longer than
   2 seconds.
+- the rows built from that markup have a budget. A span that runs over
+  several lines is opened again at the start of each row and closed at its
+  end, and some grammars nest spans as deep as the paste goes, such as
+  nested comments in Rust and template strings in JavaScript. The tags the
+  rows add this way may come to the length of the markup plus 64 KiB. Past
+  that, `lineMarkup` gives up before the page writes any row, and the paste
+  shows as plain rows with `highlighting off, nested too deeply` in the
+  status bar. A refusal, or a throw while the rows are built, ends the job,
+  so a change of selection does not start the build again.
 
 highlight.js and its themes are embedded in the binary with `include_str!`, so
 the viewer pulls nothing from a CDN and the CSP can stay this tight.
